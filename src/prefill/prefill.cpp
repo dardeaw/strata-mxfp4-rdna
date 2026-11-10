@@ -15,6 +15,8 @@
 #endif
 #include "mmq_resident_sort.hpp"
 #include "wmma_gemm.h"
+#include "strata/prefill/fp8_gemm.hpp"
+#include "strata/prefill/mxfp4_gemm.hpp"
 #include "strata/core/mtp.hpp"
 #include "strata/core/pinned_ring.hpp"
 #include "strata/core/progress.hpp"
@@ -422,7 +424,55 @@ inline int ring_slots(size_t T) {
 // The staging buffers a layout holds: the ring, and at least STAGE_GRP for the staged walk's grouped gather.  Counted
 // and taken through this one place, so the bytes the prompt path borrows cover every buffer it writes.
 inline int stage_slots(size_t T) { return std::max(ring_slots(T), STAGE_GRP); }
-constexpr int DQ = 2;              // dequantized-expert ring (FP16 gate/up + down)
+constexpr int DQ = 16;             // dequantized-expert ring (FP16 gate/up + down); 16 also bounds the FP8 grouped batch
+// STRATA_MXFP4_FP8 grouped batch: up to 16 experts' tiles per launch (matches the STAGE ring and the
+// DQ ring, so no dequant slot is reused inside a batch). One device buffer (1920 tiles) serves both
+// launches in turn; the host side assembles the tiles. Any miss falls back to the verified per-expert
+// fp8_gemm, so the batch only changes launch structure, never numerics.
+constexpr int FP8_GROUP_MAX = 8;          // experts per batch (L2 test: 8x4.9MB=39MB fits the 64MB L2; 16x78MB thrashed it)
+constexpr int64_t FP8_SMALL_MAX = 128;        // below half an M-group: per-expert, not grouped
+constexpr int FP8_TILE_CAP = 1920;        // device tiles: 16 experts x (20 GU + 40 down) N-tiles x 2
+constexpr int64_t FP8_TILE_GU_CAP = 960;  // gate/up tiles per batch (down is exactly 2x: still fits 1920)
+bool fp8_grouped_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_FP8_GROUPED");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
+}
+// STRATA_MXFP4_INKERNEL=1: skip the E4M3 pre-dequant entirely and run the in-kernel MXFP4->FP8
+// GEMMs per expert immediately (same stream order as today's giant-expert immediate path).
+// The MXFP4 blob (already staged) is read directly; no dq slots, no batch, no tiles.
+// STRATA_MXFP4_FOLDED=1: the radiance-layout GEMM -- weights read straight from the 17-byte blocks
+// and converted to E4M3 in the W staging (v_perm LUT), no dequant pass. Bit-exact vs the
+// pre-dequant path on synthetic parity shapes only; DIVERGES on long-context real prompts
+// (measured 2026-11-09: sparse layer-6 blowup, attention cliff, 93% routing flips, 0/5 on the
+// 18.8k faithful prompt while FOLDED=0 is 5/5). Do not use for production inference; the
+// pre-dequant FP8 path (FOLDED=0) is the verified-correct FP8 path (same end-to-end speed).
+bool mxfp4_folded_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_MXFP4_FOLDED");
+        const bool e = v != nullptr && v[0] != 0 && std::atoi(v) != 0;
+        if (e) std::fprintf(stderr, "strata prefill: WARNING: STRATA_MXFP4_FOLDED=1: the folded MXFP4 "
+            "kernel is known-bad on long-context reasoning (0/5 measured); prefer FOLDED=0\n");
+        return e;
+    }();
+    return on;
+}
+bool mxfp4_inkernel_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_MXFP4_INKERNEL");
+        return v != nullptr && v[0] != 0 && std::atoi(v) != 0;
+    }();
+    return on;
+}
+void fp8_group_tiles(std::vector<Fp8GroupTile>& out, const uint8_t* w, float* y, int64_t t_start,
+                     int64_t t_count, int64_t N, int64_t K, int64_t ldy) {
+    const int64_t nN = N / 64, nM = (t_count + 255) / 256;
+    for (int64_t nt = 0; nt < nN; ++nt)
+        for (int64_t mg = 0; mg < nM; ++mg) out.push_back({w, y, t_start, t_count, nt, mg, N, K, ldy});
+}
+
 // The BF16-weight projections (hyper-connection, SSM alpha/beta, indexer, router, shared gate, PLE key/value) take
 // BF16 activations here and FP32 ones in decode. STRATA_PREFILL_BF16X2=1 adds each activation's BF16 remainder as a
 // second GEMM (Y = W.hi + W.lo, ~16 mantissa bits): a router that picks its top 10 from the same x decode would.
@@ -1051,6 +1101,52 @@ struct PrefillWarmer {
     }
 };
 
+// STRATA_PREFILL_TIMING=1: the prompt path's GPU time by phase.  Events are recorded on the compute stream in order;
+// the time between two consecutive marks is charged to the phase of the first, so a gap where the GPU waits (for the
+// host's expert grouping, or for an expert's copy) lands on the phase that was waiting.  Events are reused: the marks
+// are folded at every MoE layer's host sync, after which all of them have completed.
+enum PfPhase { kPfStart, kPfHc, kPfGdn, kPfQsa, kPfQsaIdx, kPfQsaSel, kPfQsaAttn, kPfRouter, kPfHostGroup, kPfGather,
+               kPfWaitCopy, kPfDequant, kPfGemmGU, kPfGemmD, kPfCombine, kPfPle, kPfKvStage, kPfGdnConv, kPfGdnRec, kPfGdnOut, kPfHcWrite,
+               kPfHcDown, kPfHcUp, kPfHcInj, kPfHcMix, kPfQsaIdxG, kPfQsaPrep,
+               kPfCount };
+const char* const kPfNames[kPfCount] = {"embed+steps", "hc read", "gdn", "qsa proj", "qsa indexer", "qsa select",
+                                        "qsa attn", "router+shared", "host grouping", "gather", "wait copy", "dequant",
+                                        "gemm gate/up", "gemm down", "combine", "ple", "kv stage", "gdn conv+gates",
+                                        "gdn recurrence", "gdn out proj", "hc write", "hc read: down+silu", "hc read: up", "hc read: inject", "hc read: mix", "qsa: indexer gemms", "qsa: norm/rope/kv append/q prep"};
+struct PfTimer {
+    bool on = std::getenv("STRATA_PREFILL_TIMING") != nullptr;
+    std::vector<cudaEvent_t> ev;
+    std::vector<int> ph;
+    size_t used = 0;
+    double ms[kPfCount] = {};
+    void mark(int phase, cudaStream_t s) {
+        if (!on) return;
+        if (used == ev.size()) {
+            cudaEvent_t e = nullptr;
+            cudaEventCreate(&e);
+            ev.push_back(e);
+            ph.push_back(0);
+        }
+        ph[used] = phase;
+        cudaEventRecord(ev[used], s);
+        ++used;
+    }
+    // every recorded mark has completed (the stream was synchronized): charge the gaps, keep the last mark
+    void fold() {
+        if (!on || used < 2) return;
+        for (size_t i = 0; i + 1 < used; ++i) {
+            float t = 0.0f;
+            if (cudaEventElapsedTime(&t, ev[i], ev[i + 1]) == cudaSuccess) ms[ph[i]] += t;
+        }
+        std::swap(ev[0], ev[used - 1]);
+        std::swap(ph[0], ph[used - 1]);
+        used = 1;
+    }
+    ~PfTimer() {
+        for (cudaEvent_t e : ev) cudaEventDestroy(e);
+    }
+};
+
 struct Prefill::Impl {
     const core::WeightTable* wt = nullptr;
     const core::ModelGeometry* g = nullptr;
@@ -1158,6 +1254,113 @@ struct Prefill::Impl {
     size_t grp_n = 0, grp_tk = 0;        // int32s allocated; T_max * K (the offset of slot, and of src past it)
     uint16_t* dq_gu[DQ] = {};
     uint16_t* dq_d[DQ] = {};
+    Fp8GroupTile* d_tiles = nullptr;   // STRATA_MXFP4_FP8: the grouped GEMM's tiles on the device (1920)
+    std::vector<Fp8GroupTile> tile_gu, tile_dn;   // the open batch's tiles (host-side)
+    struct Fp8BEnt { int q; int64_t o, nr; bool small; };
+    std::vector<Fp8BEnt> tile_bent;               // the open batch's entries (dequant slot, row offset, rows)
+    int tile_nexp = 0;                            // its distinct experts (a batch holds at most 16)
+    // Drain the open batch: one grouped gate/up over tile_gu, per-entry SwiGLU (+ optional Hadamard)
+    // and H quantize, then one grouped down over tile_dn. False + err only when the per-expert fallback
+    // itself cannot launch. Stream-ordered on cs.
+    bool flush_fp8_grouped(int64_t N, cudaStream_t cs, std::string& err,
+                           bool had_d, int had_block, const float* had_sh,
+                           PfTimer* ptm = nullptr) {
+        if (tile_bent.empty()) return true;
+        {   // R2b census: one line per flush when STRATA_FP8_SHAPELOG=1 (timing-only, zero cost otherwise)
+            static const bool shapelog = std::getenv("STRATA_FP8_SHAPELOG") != nullptr;
+            if (shapelog) {
+                int64_t ttot = 0, nrmin = INT64_MAX, nrmax = 0;
+                int nsmall = 0;
+                for (const auto& be : tile_bent) {
+                    ttot += be.nr;
+                    if (be.nr < nrmin) nrmin = be.nr;
+                    if (be.nr > nrmax) nrmax = be.nr;
+                    if (be.nr < 64) ++nsmall;
+                }
+                std::fprintf(stderr, "fp8shape T=%lld E=%d nrmin=%lld nrmax=%lld nsmall=%d\n",
+                             (long long) ttot, tile_nexp, (long long) nrmin, (long long) nrmax, nsmall);
+            }
+        }
+        if (tile_gu.capacity() < (size_t) FP8_TILE_CAP) {
+            tile_gu.reserve(FP8_TILE_CAP); tile_dn.reserve(FP8_TILE_CAP); tile_bent.reserve(64);
+        }
+        // small experts (< half an M-group) run the verified per-expert kernel: inside the 256-row
+        // grouped tiles each would burn a full K-loop for a handful of rows.
+        bool have_big = false;
+        for (const auto& be : tile_bent) { if (!be.small) { have_big = true; break; } }
+        bool ok = false;
+        // (tile_gu holds big experts only now; giant single entries bypass the batch at the append site)
+        if (have_big && fp8_grouped_on() && d_tiles != nullptr && tile_gu.size() <= (size_t) FP8_TILE_CAP) {
+            cudaMemcpyAsync(d_tiles, tile_gu.data(), tile_gu.size() * sizeof(Fp8GroupTile),
+                            cudaMemcpyHostToDevice, cs);
+            ok = fp8_grouped_gemm(x8, x8s, d_tiles, (int) tile_gu.size(), cs);
+        }
+        if (!ok) {   // fallback: the verified per-expert path (also when grouped is switched off)
+            for (const auto& be : tile_bent) {
+                if (!fp8_gemm(x8 + be.o * N, (const uint8_t*) dq_gu[be.q], GU + be.o * 1280, be.nr,
+                              1280, N, 1280, x8s + be.o, cs)) {
+                    err = "prefill: the MXFP4 FP8 gate/up GEMM did not launch";
+                    return false;
+                }
+            }
+        } else {
+            for (const auto& be : tile_bent) {
+                if (be.small && !fp8_gemm(x8 + be.o * N, (const uint8_t*) dq_gu[be.q], GU + be.o * 1280, be.nr,
+                                          1280, N, 1280, x8s + be.o, cs)) {
+                    err = "prefill: the MXFP4 FP8 gate/up GEMM did not launch";
+                    return false;
+                }
+            }
+        }
+        tile_dn.clear();
+        for (const auto& be : tile_bent) {
+            if (!had_d) strata::kernels::fused_swiglu_quant_fp8(GU + be.o * 1280, be.nr, h8 + be.o * 640, h8s + be.o, cs);
+            else {
+                swiglu_interleaved(GU + be.o * 1280, Hh + be.o * 640, be.nr, cs);
+                strata::kernels::hadamard_rows_f16(Hh + be.o * 640, be.nr, 640, had_block, had_sh, cs);
+                strata::kernels::quantize_fp8_rows(Hh + be.o * 640, be.nr, 640, h8 + be.o * 640, h8s + be.o, cs);
+            }
+            if (!be.small) fp8_group_tiles(tile_dn, (const uint8_t*) dq_d[be.q], Dm + be.o * N, be.o, be.nr, N, 640, N);
+        }
+        if (ptm) ptm->mark(kPfGemmD, cs);
+        // small experts' down runs per-expert here, right after their H quantize above
+        for (const auto& be : tile_bent) {
+            if (be.small && !fp8_gemm(h8 + be.o * 640, (const uint8_t*) dq_d[be.q], Dm + be.o * N, be.nr, N, 640,
+                                      N, h8s + be.o, cs)) {
+                err = "prefill: the MXFP4 FP8 down GEMM did not launch";
+                return false;
+            }
+        }
+        ok = false;
+        if (have_big && fp8_grouped_on() && d_tiles != nullptr && tile_dn.size() <= (size_t) FP8_TILE_CAP) {
+            cudaMemcpyAsync(d_tiles, tile_dn.data(), tile_dn.size() * sizeof(Fp8GroupTile),
+                            cudaMemcpyHostToDevice, cs);
+            ok = fp8_grouped_gemm(h8, h8s, d_tiles, (int) tile_dn.size(), cs);
+        }
+        if (!ok) {
+            for (const auto& be : tile_bent) {
+                if (!be.small && !fp8_gemm(h8 + be.o * 640, (const uint8_t*) dq_d[be.q], Dm + be.o * N, be.nr, N, 640,
+                                           N, h8s + be.o, cs)) {
+                    err = "prefill: the MXFP4 FP8 down GEMM did not launch";
+                    return false;
+                }
+            }
+        }
+        tile_bent.clear();
+        tile_gu.clear();
+        tile_dn.clear();
+        tile_nexp = 0;
+        return true;
+    }
+    uint8_t* x8 = nullptr;      // STRATA_MXFP4_FP8: the chunk's E4M3 activations and H, with a scale per row
+    uint8_t* h8 = nullptr;
+    float* x8s = nullptr;
+    float* h8s = nullptr;
+    uint8_t* wref = nullptr;   // STRATA_MXFP4_FOLDED: per-row max block exponent, N bytes
+    uint8_t* x8c = nullptr;    // quantize-once: the chunk's T rows from mixed_h, E4M3 + one scale per row
+    float* x8cs = nullptr;
+    int64_t x8c_tag = 0;       // bumped per (chunk, layer) at routing; x8c valid iff x8c_done == x8c_tag
+    int64_t x8c_done = -1;
     uint8_t* stage_dev[RING_MAX] = {};
     int ring = STAGE;                        // the slots of this layout's ring (ring_slots)
     // THE PROMPT ROOM's resolved counts for this layout (carve): the rule's ring, the room's first slot (past the
@@ -1372,6 +1575,7 @@ namespace {
 constexpr int64_t GEMM_SCRATCH = 32ll << 20;        // FP16 elements for the largest dequantized dense weight
 constexpr size_t GEMM_WS = 32u << 20;               // cuBLAS workspace
 
+
 // THE ATTENTION HALF AND THE MoE HALF SHARE THEIR BUFFERS.  A layer runs its attention (GDN or QSA), writes it back
 // into the residual, and only then its MoE, so the three sets of scratch are never live at once: one region the size
 // of the largest holds them all.  That is ~260 KB of the ~680 KB a prompt token cost - which is what lets a chunk
@@ -1442,6 +1646,60 @@ bool pf_wmma() {
     return on;
 #endif
 }
+// STRATA_MXFP4_FP8=1: MXFP4 experts take the FP8 prompt path (vLLM's Quark W4A8 compute model).  The E2M1 weights
+// The MXFP4 W4A8 path needs FP8 (E4M3) WMMA, which exists only on RDNA4 / gfx12.  On RDNA3
+// (gfx110x) and every other family the FP8 GEMMs cannot launch, so the device capability has to
+// gate the opt-in: STRATA_MXFP4_FP8 alone must never select a kernel this GPU cannot run.
+const char* current_gcn_arch() {
+    static const std::string arch = [] {
+        int dev = 0;
+        cudaDeviceProp p{};
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess)
+            return std::string(p.gcnArchName);
+        return std::string();
+    }();
+    return arch.c_str();
+}
+bool fp8_wmma_device() {
+    static const bool ok = [] {
+        const char* v = std::getenv("STRATA_FP8_WMMA");
+        if (v != nullptr && v[0] == '0') return false;   // operator override: force the FP16 expert path
+        return std::string(current_gcn_arch()).rfind("gfx12", 0) == 0;
+    }();
+    return ok;
+}
+// are dequantized to E4M3 with their per-32 E8M0 scale (exact: a power of two times <= 4 significant bits) and the
+// activations are quantized per row to E4M3, so the expert products run on gfx12's FP8 WMMA.
+// STRATA_MXFP4_FP8_MIN_LAYER=n: layers below n stay on the FP16 expert path even when the FP8
+// path is on (drift-seed experiment: FP16 for the early layers, FP8 from layer n on).
+int64_t mx_fp8_min_layer() {
+    static const int64_t n = [] {
+        const char* v = std::getenv("STRATA_MXFP4_FP8_MIN_LAYER");
+        return (v != nullptr && *v != '\0') ? std::max<int64_t>(0, (int64_t) std::atoll(v)) : 0;
+    }();
+    return n;
+}
+bool mx_fp8_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_MXFP4_FP8");
+        const bool want = v != nullptr && v[0] == '1';
+        if (!want) return false;
+        if (!fp8_wmma_device()) {
+            const char* ov = std::getenv("STRATA_FP8_WMMA");
+            if (ov != nullptr && ov[0] == '0')
+                std::fprintf(stderr, "prefill: STRATA_MXFP4_FP8 set but STRATA_FP8_WMMA=0 -- the FP16 expert path\n");
+            else
+                std::fprintf(stderr,
+                             "prefill: STRATA_MXFP4_FP8 is set but this GPU has no FP8 WMMA (gfx12/RDNA4 required, "
+                             "got %s) -- falling back to the FP16 expert path\n",
+                             current_gcn_arch());
+            return false;
+        }
+        return true;
+    }();
+    return on;
+}
+
 const MmqPlan& mmq_plan() {
     static const MmqPlan plan = [] {
         MmqPlan p;
@@ -2000,6 +2258,17 @@ bool Prefill::carve(size_t T, void* alloc) {
         if (base == nullptr) ok = false;
     }
     for (int i = 0; i < DQ; ++i) { m.dq_gu[i] = o.take<uint16_t>(1280 * 2560, ok); m.dq_d[i] = o.take<uint16_t>(2560 * 640, ok); }
+    if (mx_fp8_on()) {   // the FP8 prompt path: T*K expert rows of activations and H (expert-row
+        // offsets span T*K, like Xs/GU/Dm), and a scale per row
+        m.x8 = o.take<uint8_t>((size_t) T * K * N, ok);
+        m.h8 = o.take<uint8_t>((size_t) T * K * 640, ok);
+        m.x8s = o.take<float>((size_t) T * K, ok);
+        m.wref = o.take<uint8_t>(2560, ok);
+        m.x8c = o.take<uint8_t>((size_t) T * N, ok);
+        m.x8cs = o.take<float>((size_t) T, ok);
+        m.h8s = o.take<float>((size_t) T * K, ok);
+        m.d_tiles = o.take<Fp8GroupTile>((size_t) FP8_TILE_CAP, ok);
+    }
     if (mmq_plan().any) {
         const MmqPlan& mp = mmq_plan();
         m.ids_identity = o.take<int32_t>(T * K, ok);
@@ -2793,6 +3062,11 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, src)),
                                        hcr ? hc_set_bytes(T, f16_io) : (uint64_t) 0}), ok);
     for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(1280 * 2560, ok); o.take<uint16_t>(2560 * 640, ok); }
+    if (mx_fp8_on()) {   // STRATA_MXFP4_FP8: the FP8 activations, H and their per-row scales (T*K expert rows)
+        o.take<uint8_t>(T * K * N, ok); o.take<uint8_t>(T * K * 640, ok); o.take<float>(T * K, ok); o.take<float>(T * K, ok);
+        o.take<Fp8GroupTile>((size_t) FP8_TILE_CAP, ok);
+        o.take<uint8_t>(T * N, ok); o.take<float>(T, ok);   // quantize-once: x8c/x8cs
+    }
     if (mmq_plan().any) {
         const MmqPlan& mp = mmq_plan();
         o.take<int32_t>(T * K, ok);
@@ -2965,51 +3239,6 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
 }  // namespace
 
 namespace {
-// STRATA_PREFILL_TIMING=1: the prompt path's GPU time by phase.  Events are recorded on the compute stream in order;
-// the time between two consecutive marks is charged to the phase of the first, so a gap where the GPU waits (for the
-// host's expert grouping, or for an expert's copy) lands on the phase that was waiting.  Events are reused: the marks
-// are folded at every MoE layer's host sync, after which all of them have completed.
-enum PfPhase { kPfStart, kPfHc, kPfGdn, kPfQsa, kPfQsaIdx, kPfQsaSel, kPfQsaAttn, kPfRouter, kPfHostGroup, kPfGather,
-               kPfWaitCopy, kPfDequant, kPfGemmGU, kPfGemmD, kPfCombine, kPfPle, kPfKvStage, kPfGdnConv, kPfGdnRec, kPfGdnOut, kPfHcWrite,
-               kPfHcDown, kPfHcUp, kPfHcInj, kPfHcMix, kPfQsaIdxG, kPfQsaPrep,
-               kPfCount };
-const char* const kPfNames[kPfCount] = {"embed+steps", "hc read", "gdn", "qsa proj", "qsa indexer", "qsa select",
-                                        "qsa attn", "router+shared", "host grouping", "gather", "wait copy", "dequant",
-                                        "gemm gate/up", "gemm down", "combine", "ple", "kv stage", "gdn conv+gates",
-                                        "gdn recurrence", "gdn out proj", "hc write", "hc read: down+silu", "hc read: up", "hc read: inject", "hc read: mix", "qsa: indexer gemms", "qsa: norm/rope/kv append/q prep"};
-struct PfTimer {
-    bool on = std::getenv("STRATA_PREFILL_TIMING") != nullptr;
-    std::vector<cudaEvent_t> ev;
-    std::vector<int> ph;
-    size_t used = 0;
-    double ms[kPfCount] = {};
-    void mark(int phase, cudaStream_t s) {
-        if (!on) return;
-        if (used == ev.size()) {
-            cudaEvent_t e = nullptr;
-            cudaEventCreate(&e);
-            ev.push_back(e);
-            ph.push_back(0);
-        }
-        ph[used] = phase;
-        cudaEventRecord(ev[used], s);
-        ++used;
-    }
-    // every recorded mark has completed (the stream was synchronized): charge the gaps, keep the last mark
-    void fold() {
-        if (!on || used < 2) return;
-        for (size_t i = 0; i + 1 < used; ++i) {
-            float t = 0.0f;
-            if (cudaEventElapsedTime(&t, ev[i], ev[i + 1]) == cudaSuccess) ms[ph[i]] += t;
-        }
-        std::swap(ev[0], ev[used - 1]);
-        std::swap(ph[0], ph[used - 1]);
-        used = 1;
-    }
-    ~PfTimer() {
-        for (cudaEvent_t e : ev) cudaEventDestroy(e);
-    }
-};
 // multi-GPU: the peer's own timeline (STRATA_PREFILL_TIMING): marks on the peer stream, folded with the primary's
 enum PePhase { kPeIdle, kPeMoeIn, kPeMoeGemm, kPeMoeOut, kPeCount };
 const char* const kPeNames[kPeCount] = {"idle", "moe in", "moe gemm", "moe out"};
@@ -4857,6 +5086,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             for (int32_t e = 0; e < m.g->n_expert && !on_cpu.empty(); ++e)   // the CPU's block, last
                                 if (on_cpu[(size_t) e]) { m.off[(size_t) e] = r; r += m.cnt[(size_t) e]; }
                             m.off[(size_t) m.g->n_expert] = r;
+                            ++m.x8c_tag;   // quantize-once: this (chunk, layer)'s x8c is stale from here on
                             rows_local -= rows_cpu;
                         }
                         std::vector<int32_t> fill(m.off.begin(), m.off.end() - 1);
@@ -5685,7 +5915,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                         gu.n = nx; gu.xq = m.Xq; gu.bounds = m.bounds_dev + rg.a; gu.ids = m.ids_identity;
                                         gu.total_rows = T * K; gu.max_rows = maxr; gu.dst = m.GU - ra * 1280; gu.ld_dst = 1280;
                                         gu.y_scale = mmq::fp4_activations(mmq_gt) ? m.Xscale : nullptr;
-                                        m.mmq_ctx->run(gu, m.cs);
+                                m.mmq_ctx->run(gu, m.cs);
                                         if (lay.native && lay.fmt[(size_t) l].tail_off)
                                             mmq::swiglu_scaled(m.GU, m.H, nra, 640, m.bounds_dev + rg.a, nx, m.grp_tail + eo * 4, ra, m.cs);
                                         else
@@ -5767,22 +5997,123 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 return true;
                             }
                             const int q = (int) (j % DQ);
+                            const bool fp8 = lay.native && mx_fp8_on() && lay.fmt[(size_t) l].gu_type == 39 &&
+                                             lay.fmt[(size_t) l].d_type == 39 && lay.fmt[(size_t) l].tail_off == 0 &&
+                                             m.x8 != nullptr && m.h8 != nullptr && m.x8s != nullptr && m.h8s != nullptr && l >= mx_fp8_min_layer();
                             if (lay.native) {
                                 // plan v0.3 P6: a native pack's layer, dequantized by llama.cpp's own formulas
                                 const auto& f = lay.fmt[(size_t) l];
-                                strata::kernels::iq_dequant_gu_f16(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff, f.n_embd,
-                                                                   m.dq_gu[q], m.cs,
-                                                                   f.tail_off ? (const float*) (blob_dev + f.tail_off) : nullptr);
-                                strata::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off, f.n_embd * f.n_ff, m.dq_d[q], m.cs,
-                                                                f.tail_off ? (const float*) (blob_dev + f.tail_off) + 2 : nullptr);
+                                if (fp8 && !mxfp4_inkernel_on() && !mxfp4_folded_on()) {
+                                    // vLLM's W4A8 compute model: MXFP4 -> FP8 E4M3 (the E8M0 scale folded in), the
+                                    // activations quantized per row below, the products on gfx12's FP8 WMMA
+                                    strata::kernels::iq_dequant_gu_mxfp4_fp8(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff,
+                                                                             f.n_embd, (uint8_t*) m.dq_gu[q], m.cs);
+                                    strata::kernels::iq_dequant_mxfp4_fp8(f.d_type, blob_dev + f.down_off, f.n_embd * f.n_ff,
+                                                                          (uint8_t*) m.dq_d[q], m.cs);
+                                } else if (!fp8) {
+                                    strata::kernels::iq_dequant_gu_f16(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff, f.n_embd,
+                                                                       m.dq_gu[q], m.cs,
+                                                                       f.tail_off ? (const float*) (blob_dev + f.tail_off) : nullptr);
+                                    strata::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off, f.n_embd * f.n_ff, m.dq_d[q], m.cs,
+                                                                    f.tail_off ? (const float*) (blob_dev + f.tail_off) + 2 : nullptr);
+                                }
                             } else {
                                 blob_dequant_f16(blob_dev, m.dq_gu[q], m.dq_d[q], m.cs);
                             }
                             if (slot >= 0) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
                             const int64_t o0 = m.off[(size_t) e], ne = m.cnt[(size_t) e];
-                            pt.mark(kPfGemmGU, cs);
-                            m.gemm.f16(m.Xs + o0 * N, m.dq_gu[q], m.GU + o0 * 1280, ne, 1280, N);
-                            swiglu_interleaved(m.GU + o0 * 1280, m.Hh + o0 * 640, ne, m.cs);
+                            if (fp8) {
+                                // Grouped batch: the dequant above stays per expert; its GEMMs join the open
+                                // batch (flushed at 8 experts, on tile overflow, or at the walk's end below).
+                                const int64_t need = (int64_t) 20 * ((ne + 255) / 256);
+                                if (mxfp4_inkernel_on() || mxfp4_folded_on() || need > FP8_TILE_CAP) {
+                                    // One expert alone exceeds the device tile buffer: run it per-expert
+                                    // immediately (same stream order), outside the batch.
+                                    pt.mark(kPfGemmGU, cs);
+                                    strata::kernels::quantize_fp8_rows(m.Xs + o0 * N, ne, N, m.x8 + o0 * N, m.x8s + o0, m.cs);
+                                    if (mxfp4_folded_on()) {
+                                        const auto& f = lay.fmt[(size_t) l];
+                                        if (!strata::prefill::mxfp4_folded_wref(blob_dev, blob_dev + f.up_off, nullptr, m.wref,
+                                                                                1280, N, true, m.cs) ||
+                                            !strata::prefill::mxfp4_folded_gu(m.x8 + o0 * N, blob_dev, blob_dev + f.up_off, m.wref,
+                                                                              m.GU + o0 * 1280, ne, 1280, N, 1280, m.x8s + o0, m.cs)) {
+                                            err = "prefill: the MXFP4 folded gate/up GEMM did not launch";
+                                            return false;
+                                        }
+                                    } else if (mxfp4_inkernel_on()) {
+                                        const auto& f = lay.fmt[(size_t) l];
+                                        if (!strata::prefill::mxfp4_gemm_gu(m.x8 + o0 * N, blob_dev, blob_dev + f.up_off, m.GU + o0 * 1280, ne, 1280,
+                                                                            N, 1280, m.x8s + o0, m.cs)) {
+                                            err = "prefill: the MXFP4 FP8 gate/up GEMM did not launch";
+                                            return false;
+                                        }
+                                    } else if (!strata::prefill::fp8_gemm(m.x8 + o0 * N, (const uint8_t*) m.dq_gu[q], m.GU + o0 * 1280, ne, 1280,
+                                                       N, 1280, m.x8s + o0, m.cs)) {
+                                        err = "prefill: the MXFP4 FP8 gate/up GEMM did not launch";
+                                        return false;
+                                    }
+                                    if (!had_d) strata::kernels::fused_swiglu_quant_fp8(m.GU + o0 * 1280, ne, m.h8 + o0 * 640, m.h8s + o0, m.cs);
+                                    else {
+                                        swiglu_interleaved(m.GU + o0 * 1280, m.Hh + o0 * 640, ne, m.cs);
+                                        strata::kernels::hadamard_rows_f16(m.Hh + o0 * 640, ne, 640, had_block, had_sh, m.cs);
+                                        strata::kernels::quantize_fp8_rows(m.Hh + o0 * 640, ne, 640, m.h8 + o0 * 640, m.h8s + o0, m.cs);
+                                    }
+                                    pt.mark(kPfGemmD, cs);
+                                    if (mxfp4_folded_on()) {
+                                        const auto& f = lay.fmt[(size_t) l];
+                                        if (!strata::prefill::mxfp4_folded_wref(nullptr, nullptr, blob_dev + f.down_off, m.wref,
+                                                                                N, 640, false, m.cs) ||
+                                            !strata::prefill::mxfp4_folded_d(m.h8 + o0 * 640, blob_dev + f.down_off, m.wref,
+                                                                             m.Dm + o0 * N, ne, N, 640, N, m.h8s + o0, m.cs)) {
+                                            err = "prefill: the MXFP4 folded down GEMM did not launch";
+                                            return false;
+                                        }
+                                    } else if (mxfp4_inkernel_on()) {
+                                        const auto& f = lay.fmt[(size_t) l];
+                                        if (!strata::prefill::mxfp4_gemm_d(m.h8 + o0 * 640, blob_dev + f.down_off, m.Dm + o0 * N, ne, N, 640,
+                                                                            N, m.h8s + o0, m.cs)) {
+                                            err = "prefill: the MXFP4 FP8 down GEMM did not launch";
+                                            return false;
+                                        }
+                                    } else if (!strata::prefill::fp8_gemm(m.h8 + o0 * 640, (const uint8_t*) m.dq_d[q], m.Dm + o0 * N, ne, N, 640,
+                                                       N, m.h8s + o0, m.cs)) {
+                                        err = "prefill: the MXFP4 FP8 down GEMM did not launch";
+                                        return false;
+                                    }
+                                } else {
+                                    const bool small = ne < FP8_SMALL_MAX;
+                                    if (m.tile_nexp >= FP8_GROUP_MAX ||
+                                        (!small && m.tile_gu.size() + (size_t) need > (size_t) FP8_TILE_GU_CAP)) {
+                                        pt.mark(kPfGemmGU, cs);
+                                        if (!m.flush_fp8_grouped(N, m.cs, err, had_d, had_block, had_sh, &pt)) return false;
+                                    }
+                                    // Quantize-once: the first batched expert of this (chunk, layer)
+                                    // quantizes the chunk's T rows from mixed_h into x8c/x8cs and gathers
+                                    // the whole [0, T*K) range into x8/x8s; every expert's GEMM then reads
+                                    // its slice. Falls back to the per-expert quantize on Hadamard-folded packs.
+                                    const bool qonce_ok =
+                                        m.x8c != nullptr && m.x8cs != nullptr &&
+                                        m.mixed_h != nullptr && m.src_dev != nullptr &&
+                                        (size_t) l < m.had_sx.size() && m.had_sx[(size_t) l] == nullptr;
+                                    if (qonce_ok) {
+                                        if (m.x8c_done != m.x8c_tag) {
+                                            strata::kernels::quantize_fp8_rows(m.mixed_h, T, N, m.x8c, m.x8cs, m.cs);
+                                            gather_x8c_full(m.x8c, m.x8cs, m.src_dev, T * K, N, m.x8, m.x8s, m.cs);
+                                            m.x8c_done = m.x8c_tag;
+                                        }
+                                    } else {
+                                        strata::kernels::quantize_fp8_rows(m.Xs + o0 * N, ne, N, m.x8 + o0 * N, m.x8s + o0, m.cs);
+                                    }
+                                    if (!small) fp8_group_tiles(m.tile_gu, (const uint8_t*) m.dq_gu[q], m.GU + o0 * 1280, o0, ne,
+                                                                  1280, N, 1280);
+                                    m.tile_bent.push_back({q, o0, ne, small});
+                                    ++m.tile_nexp;
+                                }
+                            } else {
+                                pt.mark(kPfGemmGU, cs);
+                                m.gemm.f16(m.Xs + o0 * N, m.dq_gu[q], m.GU + o0 * 1280, ne, 1280, N);
+                                swiglu_interleaved(m.GU + o0 * 1280, m.Hh + o0 * 640, ne, m.cs);
+                            }
                             // APR, deliberately in place on the fp16 H: hadamard_rows_f16 reads fp16, runs the
                             // butterflies in fp32 and rounds once on the store, so against an fp32 rotation the only
                             // extra error is the one fp16 rounding of the SwiGLU output before it (~2^-11 relative per
@@ -5791,9 +6122,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             // of types and builds without MMQ (the MMQ path rotates fp32 H).  native_expert_parity
                             // bounds the fp16 rotation against the float one at relative L1 error < 2e-3.  The
                             // gate/up input (Xs above) is handled the same way.
-                            if (had_d) strata::kernels::hadamard_rows_f16(m.Hh + o0 * 640, ne, 640, had_block, had_sh, m.cs);
-                            pt.mark(kPfGemmD, cs);
-                            m.gemm.f16(m.Hh + o0 * 640, m.dq_d[q], m.Dm + o0 * N, ne, N, 640);
+                            if (!fp8) {
+                                if (had_d) strata::kernels::hadamard_rows_f16(m.Hh + o0 * 640, ne, 640, had_block, had_sh, m.cs);
+                                pt.mark(kPfGemmD, cs);
+                                m.gemm.f16(m.Hh + o0 * 640, m.dq_d[q], m.Dm + o0 * N, ne, N, 640);
+                            }
+                            // (fp8: SwiGLU, the H quantize and the down GEMM run in the batch flush)
                             return true;
                         };
                         if (ws_layer) {
@@ -5837,6 +6171,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     --pending;   // compute recorded the slot's release event before any reuse
                                 }
                             }
+                            if (!m.tile_bent.empty()) {   // FP8 grouped: drain the walk's tail
+                                pt.mark(kPfGemmGU, cs);
+                                if (!m.flush_fp8_grouped(N, m.cs, err, had_d, had_block, had_sh, &pt)) return false;
+                            }
                         } else {
                             // the streamed walk: this layer's entries [k, kend) in id order; an entry the routing did not
                             // pick only gives its slot back
@@ -5877,6 +6215,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 }
                             }
                             release_to(m.g->n_expert);
+                            if (!m.tile_bent.empty()) {   // FP8 grouped: drain the walk's tail
+                                pt.mark(kPfGemmGU, cs);
+                                if (!m.flush_fp8_grouped(N, m.cs, err, had_d, had_block, had_sh, &pt)) return false;
+                            }
                         }
                     }
                     pt.mark(kPfCombine, cs);
@@ -6977,6 +7319,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         // per super-chunk, then per entry its rows' FP16 inputs (lb.mixed_h, the bits run_impl's gather reads) through
         // two FP16 GEMMs into the group's Dm rows; the group's rows are added per token as on the MMQ path
         const bool fp16_l = !mmq_plan().layer[(size_t) l];
+        // STRATA_MXFP4_FP8: the same FP16 path, with MXFP4 dequantized to E4M3 and the products on FP8 WMMA
+        const bool fp8 = fp16_l && lay.native && lay.fmt[(size_t) l].gu_type == 39 &&
+                         lay.fmt[(size_t) l].d_type == 39 && lay.fmt[(size_t) l].tail_off == 0 &&
+                         m.x8 != nullptr && m.h8 != nullptr && m.x8s != nullptr && m.h8s != nullptr && l >= mx_fp8_min_layer();
         const size_t mmq_gub = fp16_l ? 0 : mmq::matrix_bytes(mmq_gt, 1280, N), mmq_db = fp16_l ? 0 : mmq::matrix_bytes(mmq_dt, N, 640);
         size_t staged = 0, u = 0;
         const uint8_t* blob_dev = nullptr;
@@ -7008,10 +7354,17 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     dq = (dq + 1) % DQ;
                     if (lay.native) {
                         const auto& f = lay.fmt[(size_t) l];
-                        strata::kernels::iq_dequant_gu_f16(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff, f.n_embd,
-                                                           m.dq_gu[dq], cs, nullptr);
-                        strata::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off, f.n_embd * f.n_ff, m.dq_d[dq], cs,
-                                                        nullptr);
+                        if (fp8 && !mxfp4_inkernel_on() && !mxfp4_folded_on()) {
+                            strata::kernels::iq_dequant_gu_mxfp4_fp8(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff,
+                                                                     f.n_embd, (uint8_t*) m.dq_gu[dq], cs);
+                            strata::kernels::iq_dequant_mxfp4_fp8(f.d_type, blob_dev + f.down_off, f.n_embd * f.n_ff,
+                                                                  (uint8_t*) m.dq_d[dq], cs);
+                            } else if (!fp8) {
+                                strata::kernels::iq_dequant_gu_f16(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff, f.n_embd,
+                                                               m.dq_gu[dq], cs, nullptr);
+                            strata::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off, f.n_embd * f.n_ff, m.dq_d[dq], cs,
+                                                            nullptr);
+                        }
                     } else {
                         blob_dequant_f16(blob_dev, m.dq_gu[dq], m.dq_d[dq], cs);
                     }
@@ -7023,12 +7376,83 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 // this entry's rows (group-relative offset o): FP16 inputs, gate/up, SwiGLU, down
                 const int64_t o = ents[j].r0 - gp.r0, nr = ents[j].nr;
                 gather_rows16(lb.mixed_h, d_row_tok + ents[j].r0, m.Xs + o * N, nr, N, cs);
-                pt.mark(kPfGemmGU, cs);
-                m.gemm.f16(m.Xs + o * N, m.dq_gu[dq], m.GU + o * 1280, nr, 1280, N);
-                swiglu_interleaved(m.GU + o * 1280, m.Hh + o * 640, nr, cs);
-                pt.mark(kPfGemmD, cs);
-                m.gemm.f16(m.Hh + o * 640, m.dq_d[dq], m.Dm + o * N, nr, N, 640);
+                if (fp8) {
+                    // Grouped batch: the dequant above stays per expert; its GEMMs join the open batch.
+                    // Flush at 8 experts, on tile overflow, or at the group end below (the combine reads Dm).
+                    const bool new_exp = (j == 0 || ents[j - 1].e != e);
+                    const int64_t need = (int64_t) 20 * ((nr + 255) / 256);
+                    if (mxfp4_inkernel_on() || mxfp4_folded_on() || need > FP8_TILE_CAP) {
+                        // One entry alone exceeds the device tile buffer: run it per-expert immediately.
+                        pt.mark(kPfGemmGU, cs);
+                        strata::kernels::quantize_fp8_rows(m.Xs + o * N, nr, N, m.x8 + o * N, m.x8s + o, cs);
+                        if (mxfp4_folded_on()) {
+                            const auto& f = lay.fmt[(size_t) l];
+                            if (!strata::prefill::mxfp4_folded_wref(blob_dev, blob_dev + f.up_off, nullptr, m.wref,
+                                                                    1280, N, true, cs) ||
+                                !strata::prefill::mxfp4_folded_gu(m.x8 + o * N, blob_dev, blob_dev + f.up_off, m.wref,
+                                                                  m.GU + o * 1280, nr, 1280, N, 1280, m.x8s + o, cs)) {
+                                err = "prefill: the MXFP4 folded gate/up GEMM did not launch";
+                                return false;
+                            }
+                        } else if (mxfp4_inkernel_on()) {
+                            const auto& f = lay.fmt[(size_t) l];
+                            if (!strata::prefill::mxfp4_gemm_gu(m.x8 + o * N, blob_dev, blob_dev + f.up_off, m.GU + o * 1280, nr, 1280,
+                                                                 N, 1280, m.x8s + o, cs)) {
+                                err = "prefill: the MXFP4 FP8 gate/up GEMM did not launch";
+                                return false;
+                            }
+                        } else if (!strata::prefill::fp8_gemm(m.x8 + o * N, (const uint8_t*) m.dq_gu[dq], m.GU + o * 1280, nr, 1280, N,
+                                                        1280, m.x8s + o, cs)) {
+                            err = "prefill: the MXFP4 FP8 gate/up GEMM did not launch";
+                            return false;
+                        }
+                        strata::kernels::fused_swiglu_quant_fp8(m.GU + o * 1280, nr, m.h8 + o * 640, m.h8s + o, cs);
+                        pt.mark(kPfGemmD, cs);
+                        if (mxfp4_folded_on()) {
+                            const auto& f = lay.fmt[(size_t) l];
+                            if (!strata::prefill::mxfp4_folded_wref(nullptr, nullptr, blob_dev + f.down_off, m.wref,
+                                                                    N, 640, false, cs) ||
+                                !strata::prefill::mxfp4_folded_d(m.h8 + o * 640, blob_dev + f.down_off, m.wref,
+                                                                 m.Dm + o * N, nr, N, 640, N, m.h8s + o, cs)) {
+                                err = "prefill: the MXFP4 folded down GEMM did not launch";
+                                return false;
+                            }
+                        } else if (mxfp4_inkernel_on()) {
+                            const auto& f = lay.fmt[(size_t) l];
+                            if (!strata::prefill::mxfp4_gemm_d(m.h8 + o * 640, blob_dev + f.down_off, m.Dm + o * N, nr, N, 640,
+                                                                N, m.h8s + o, cs)) {
+                                err = "prefill: the MXFP4 FP8 down GEMM did not launch";
+                                return false;
+                            }
+                        } else if (!strata::prefill::fp8_gemm(m.h8 + o * 640, (const uint8_t*) m.dq_d[dq], m.Dm + o * N, nr, N, 640,
+                                                        N, m.h8s + o, cs)) {
+                            err = "prefill: the MXFP4 FP8 down GEMM did not launch";
+                            return false;
+                        }
+                    } else {
+                        const bool small = nr < FP8_SMALL_MAX;
+                        if ((new_exp && m.tile_nexp >= FP8_GROUP_MAX) ||
+                            (!small && m.tile_gu.size() + (size_t) need > (size_t) FP8_TILE_GU_CAP)) {
+                            pt.mark(kPfGemmGU, cs);
+                            if (!m.flush_fp8_grouped(N, cs, err, false, 0, nullptr, &pt)) return false;
+                        }
+                        strata::kernels::quantize_fp8_rows(m.Xs + o * N, nr, N, m.x8 + o * N, m.x8s + o, cs);
+                        if (!small) fp8_group_tiles(m.tile_gu, (const uint8_t*) m.dq_gu[dq], m.GU + o * 1280, o, nr, 1280, N, 1280);
+                        m.tile_bent.push_back({dq, o, nr, small});
+                        if (new_exp || m.tile_bent.size() == 1) ++m.tile_nexp;
+                    }
+                } else {
+                    pt.mark(kPfGemmGU, cs);
+                    m.gemm.f16(m.Xs + o * N, m.dq_gu[dq], m.GU + o * 1280, nr, 1280, N);
+                    swiglu_interleaved(m.GU + o * 1280, m.Hh + o * 640, nr, cs);
+                    pt.mark(kPfGemmD, cs);
+                    m.gemm.f16(m.Hh + o * 640, m.dq_d[dq], m.Dm + o * N, nr, N, 640);
+                }
                 if (j + 1 < gp.j1) continue;
+                if (fp8) {   // drain the batch before the group's combine reads Dm
+                    pt.mark(kPfGemmGU, cs);
+                    if (!m.flush_fp8_grouped(N, cs, err, false, 0, nullptr, &pt)) return false;
+                }
                 pt.mark(kPfCombine, cs);
                 moe_scatter_add(m.Dm, d_u_tok + gp.u_at, d_u_off + gp.uo_at, d_u_rows + gp.r0,
                                 d_u_w + gp.r0, gp.nu, lb.acc, cs);

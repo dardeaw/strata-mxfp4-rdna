@@ -50,6 +50,15 @@ __device__ __forceinline__ int get_int_b2(const void* x, const int& i32) {
     return x32;
 }
 __device__ __forceinline__ int get_int_b4(const void* x, const int& i32) { return ((const int*) x)[i32]; }
+// MXFP4's 17-byte blocks leave its nibbles only byte-aligned (vecdotq.cuh's get_int_b1)
+__device__ __forceinline__ int get_int_b1(const void* x, const int& i32) {
+    const uint8_t* x8 = (const uint8_t*) x;
+    return x8[4 * i32 + 0] | (x8[4 * i32 + 1] << 8) | (x8[4 * i32 + 2] << 16) | (x8[4 * i32 + 3] << 24);
+}
+// An E8M0 exponent as 2^(e - 128): ggml's GGML_E8M0_TO_FP32_HALF, the half undoing kvalues_mxfp4's doubling
+__device__ __forceinline__ float e8m0_to_fp32_half(uint8_t e) {
+    return __uint_as_float(e < 2 ? 0x00200000u << e : (uint32_t) (e - 1) << 23);
+}
 __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
     const uint32_t p = __popc(v) & 1;
     const uint32_t s = v ^ p << 7;
@@ -297,6 +306,23 @@ __device__ __forceinline__ float vec_dot_iq4_nl_q8_1(const void* __restrict__ vb
     }
     const float d = __half2float(bq4->d) * __low2float(bq8_1->ds);
     return d * sumi;
+}
+
+// MXFP4 (llama-quantize's MXFP4_MOE experts): IQ4_NL's layout with the FP4 (E2M1) table and one E8M0 exponent per
+// 32 values instead of an fp16 d - vecdotq.cuh's vec_dot_mxfp4_q8_1 at 3cf03257.
+__device__ __forceinline__ float vec_dot_mxfp4_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+                                                    const int& kbx, const int& iqs) {
+    const block_mxfp4* bq4 = (const block_mxfp4*) vbq + kbx;
+    const int* q8 = (const int*) bq8_1->qs + iqs;
+    int sumi = 0;
+#pragma unroll
+    for (int l = 0; l < 2; ++l) {
+        const int aux_q4 = get_int_b1(bq4->qs, iqs + l);
+        const int2 v = get_int_from_table_16(aux_q4, kvalues_mxfp4);
+        sumi = ggml_cuda_dp4a(v.x, q8[l + 0], sumi);
+        sumi = ggml_cuda_dp4a(v.y, q8[l + 4], sumi);
+    }
+    return e8m0_to_fp32_half(bq4->e) * __low2float(bq8_1->ds) * sumi;
 }
 
 // IQ4_XS: 256 values as 8 sub-blocks of 32 (6-bit scale each); one call covers one sub-block (iqs = 4 * sub-block),
@@ -799,6 +825,8 @@ template<> struct Fmt<18> { static constexpr int qk = 256, ipb = 8, step = 2;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq3_xxs_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<20> { static constexpr int qk = 32, ipb = 2, step = 2;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq4_nl_q8_1(v, y, kbx, iqs); } };
+template<> struct Fmt<39> { static constexpr int qk = 32, ipb = 2, step = 2;
+    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_mxfp4_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<21> { static constexpr int qk = 256, ipb = 8, step = 2;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq3_s_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<23> { static constexpr int qk = 256, ipb = 8, step = 4;
@@ -843,17 +871,17 @@ STRATA_TQP_FMT(149)
 // The formats of each role, one list each so a type cannot be in one switch and missing from another.  Every
 // entry is a kernel template for each CUDA architecture of the build, hence two lists rather than one.
 #ifdef STRATA_Q6K_EXPERTS   // opt-in build (-DSTRATA_Q6K_EXPERTS=ON): one more instance per kernel, loaded at start
-#define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(14) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(147) X(148) X(149)
+#define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(14) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(147) X(148) X(149) X(39)
 #else
-#define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(147) X(148) X(149)
+#define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(147) X(148) X(149) X(39)
 #endif
 // Q5_K / Q6_K downs: Qwen3.6-35B-A3B (FF 512, whole 256-blocks per row); Flash-Next's FF 640 never selects them
 #ifdef STRATA_Q6K_EXPERTS
-#define STRATA_D_FMTS(X) X(20) X(23) X(42) X(7) X(6) X(2) X(3) X(8) X(13) X(14) X(40) X(144) X(146) X(147) X(148) X(149)
+#define STRATA_D_FMTS(X) X(20) X(23) X(42) X(7) X(6) X(2) X(3) X(8) X(13) X(14) X(40) X(144) X(146) X(147) X(148) X(149) X(39)
 #else
-#define STRATA_D_FMTS(X) X(20) X(23) X(42) X(7) X(6) X(2) X(3) X(8) X(13) X(40) X(144) X(146) X(147) X(148) X(149)
+#define STRATA_D_FMTS(X) X(20) X(23) X(42) X(7) X(6) X(2) X(3) X(8) X(13) X(40) X(144) X(146) X(147) X(148) X(149) X(39)
 #endif
-#define STRATA_MMVQ_FMTS(X) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(146) X(147) X(148) X(149)
+#define STRATA_MMVQ_FMTS(X) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(146) X(147) X(148) X(149) X(39)
 template<> struct Fmt<40> { static constexpr int qk = 64, ipb = 2, step = 4;     // NVFP4: 2 calls of 32 values
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_nvfp4_q8_1(v, y, kbx, iqs); } };
 
@@ -1225,6 +1253,22 @@ template<> struct Split<20> {   // IQ4_NL
         sumi = ggml_cuda_dp4a(r.v[1].y, p1.y, sumi);
         const float d = r.dw * d8;
         return d * sumi;
+    }
+};
+template<> inline constexpr bool kSplit<39> = true;
+template<> struct Split<39> {   // MXFP4: Split<20> with the FP4 table, byte-aligned nibbles and the E8M0 scale
+    using W = Split<20>::W;
+    template<bool STAGE_GRID = false>
+    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
+        const block_mxfp4* bq4 = (const block_mxfp4*) vbq + kbx;
+        W r;
+#pragma unroll
+        for (int l = 0; l < 2; ++l) r.v[l] = get_int_from_table_16(get_int_b1(bq4->qs, iqs + l), kvalues_mxfp4);
+        r.dw = e8m0_to_fp32_half(bq4->e);
+        return r;
+    }
+    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+        return Split<20>::apply(r, bq8_1, iqs);
     }
 };
 template<> inline constexpr bool kSplit<23> = true;
@@ -3183,6 +3227,18 @@ __device__ void dq_q4_0(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     }
 }
 template<typename dst_t>
+__device__ void dq_mxfp4(const void* vx, int64_t ibs, dst_t* yy, int tid) {
+    const block_mxfp4* x = (const block_mxfp4*) vx + ibs * (QK_K / QK_MXFP4);
+    const int ib = tid % 8, il = tid / 8;
+    const float d = e8m0_to_fp32_half(x[ib].e);
+    dst_t* y = yy + 32 * ib;
+    for (int j = 0; j < 4; ++j) {
+        const int iqs = 4 * il + j;                   // dequantize_row_mxfp4: value pairs iqs, iqs + 16
+        y[iqs] = cvt<dst_t>(d * kvalues_mxfp4[x[ib].qs[iqs] & 0xf]);
+        y[iqs + 16] = cvt<dst_t>(d * kvalues_mxfp4[x[ib].qs[iqs] >> 4]);
+    }
+}
+template<typename dst_t>
 __device__ void dq_q4_1(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     const block_q4_1* x = (const block_q4_1*) vx + ibs * (QK_K / QK4_1);
     const int ib = tid % 8, il = tid / 8;
@@ -3330,6 +3386,7 @@ __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs,
         case 3: dq_q4_1(vx, ibs, y, tid); break;
         case 40: dq_nvfp4(vx, ibs, y, tid); break;
         case 8: dq_q8_0(vx, ibs, y, tid); break;
+        case 39: dq_mxfp4(vx, ibs, y, tid); break;
         case 30: dq_bf16(vx, ibs, y, tid); break;
         case 144: dq_tq<144>(vx, ibs, y, tid); break;
         case 145: dq_tq<145>(vx, ibs, y, tid); break;
@@ -3376,7 +3433,7 @@ __global__ void dequant_gu_kernel(int ty, const void* __restrict__ gate, const v
 
 // the types dq_dispatch dequantizes
 bool is_iq(int t) {
-    return t == 16 || t == 17 || t == 18 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 11 ||
+    return t == 16 || t == 17 || t == 18 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 11 || t == 39 ||   // MXFP4
 #ifdef STRATA_Q6K_EXPERTS
            t == 12 || t == 13 || t == 14 || t == 7 || t == 6 || t == 2 || t == 3 || t == 8 || t == 40 || t == 144 || t == 145 || t == 146 || t == 147 || t == 148 || t == 149;
 #else
@@ -3389,6 +3446,14 @@ int gu_qk(int t) {
 #define STRATA_QK(T) case T: return Fmt<T>::qk;
         STRATA_GU_FMTS(STRATA_QK)
 #undef STRATA_QK
+        default: return 0;
+    }
+}
+int gu_ipb(int t) {   // dot calls per block of the gate/up formats (K = blocks * ipb)
+    switch (t) {
+#define STRATA_IPB(T) case T: return Fmt<T>::ipb;
+        STRATA_GU_FMTS(STRATA_IPB)
+#undef STRATA_IPB
         default: return 0;
     }
 }
@@ -5329,6 +5394,7 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
         case 17: return (size_t) (n / 256) * sizeof(block_iq2_xs);
         case 18: return (size_t) (n / 256) * sizeof(block_iq3_xxs);
         case 20: return (size_t) (n / 32) * sizeof(block_iq4_nl);
+        case 39: return (size_t) (n / 32) * sizeof(block_mxfp4);
         case 21: return (size_t) (n / 256) * sizeof(block_iq3_s);
         case 22: return (size_t) (n / 256) * sizeof(block_iq2_s);
         case 29: return (size_t) (n / 256) * sizeof(block_iq1_m);
@@ -5415,6 +5481,542 @@ void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, in
     dequant_gu_kernel<<<dim3((unsigned) (n_ff * per_row), 2), 32, 0, (cudaStream_t) stream>>>(t, gate, up, per_row,
                                                                                            (__half*) dst, tail);
     check("iq_dequant_gu_f16");
+}
+
+// ---- MXFP4 -> FP8 E4M3 (STRATA_MXFP4_FP8): vLLM's Quark W4A8 compute model.  QuarkW4A8Fp8MoEMethod dequantizes
+// MXFP4 experts with their per-32 E8M0 scale and runs the products in FP8 E4M3 (AITER moe_gemm_a8w4 / scaled_mm).
+// An E2M1 value times a power of two is an E4M3 value (<= 4 significant bits, within range), so the weight
+// dequantization is exact; the activations take vLLM's dynamic per-token E4M3 quantization.
+__device__ __forceinline__ uint8_t f32_to_e4m3(float v) {
+    const uint32_t u = __float_as_uint(v);
+    const uint8_t sign = (uint8_t) ((u >> 24) & 0x80u);
+    const uint32_t a = u & 0x7fffffffu;
+    if (a > 0x7f800000u) return (uint8_t) (sign | 0x7Fu);   // NaN
+    if (a == 0x7f800000u) return (uint8_t) (sign | 0x7Eu);  // inf -> saturate
+    if (a < 0x3a800000u) return sign;                        // < 2^-9
+    if (a < 0x3c800000u) {                                    // subnormal, 2^-9 units
+        const int q = __float2int_rn(__uint_as_float(a) * 512.0f);
+        return (uint8_t) (sign | (q >= 8 ? 0x08 : q));
+    }
+    int e = (int) ((a >> 23) & 0xFFu) - 127;
+    if (e > 8) return (uint8_t) (sign | 0x7Eu);
+    const uint32_t m = a & 0x7FFFFFu;
+    uint32_t mant = (m + 0x0007FFFFu + ((m >> 20) & 1u)) >> 20;  // RNE, 3 mantissa bits
+    if (mant == 8) { mant = 0; ++e; }
+    if (e == 8 && mant > 6) return (uint8_t) (sign | 0x7Eu);
+    return (uint8_t) (sign | ((e + 7) << 3) | mant);
+}
+
+__constant__ uint8_t k_mxfp4_fp8_lut_dq[4096] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128,
+    0, 0, 0, 0, 0, 0, 0, 1, 0, 128, 128, 128, 128, 128, 128, 129,
+    0, 0, 0, 0, 0, 1, 1, 2, 0, 128, 128, 128, 128, 129, 129, 130,
+    0, 0, 0, 1, 1, 2, 2, 3, 0, 128, 128, 129, 129, 130, 130, 131,
+    0, 0, 1, 2, 2, 3, 4, 6, 0, 128, 129, 130, 130, 131, 132, 134,
+    0, 1, 2, 3, 4, 6, 8, 12, 0, 129, 130, 131, 132, 134, 136, 140,
+    0, 2, 4, 6, 8, 12, 16, 20, 0, 130, 132, 134, 136, 140, 144, 148,
+    0, 4, 8, 12, 16, 20, 24, 28, 0, 132, 136, 140, 144, 148, 152, 156,
+    0, 8, 16, 20, 24, 28, 32, 36, 0, 136, 144, 148, 152, 156, 160, 164,
+    0, 16, 24, 28, 32, 36, 40, 44, 0, 144, 152, 156, 160, 164, 168, 172,
+    0, 24, 32, 36, 40, 44, 48, 52, 0, 152, 160, 164, 168, 172, 176, 180,
+    0, 32, 40, 44, 48, 52, 56, 60, 0, 160, 168, 172, 176, 180, 184, 188,
+    0, 40, 48, 52, 56, 60, 64, 68, 0, 168, 176, 180, 184, 188, 192, 196,
+    0, 48, 56, 60, 64, 68, 72, 76, 0, 176, 184, 188, 192, 196, 200, 204,
+    0, 56, 64, 68, 72, 76, 80, 84, 0, 184, 192, 196, 200, 204, 208, 212,
+    0, 64, 72, 76, 80, 84, 88, 92, 0, 192, 200, 204, 208, 212, 216, 220,
+    0, 72, 80, 84, 88, 92, 96, 100, 0, 200, 208, 212, 216, 220, 224, 228,
+    0, 80, 88, 92, 96, 100, 104, 108, 0, 208, 216, 220, 224, 228, 232, 236,
+    0, 88, 96, 100, 104, 108, 112, 116, 0, 216, 224, 228, 232, 236, 240, 244,
+    0, 96, 104, 108, 112, 116, 120, 124, 0, 224, 232, 236, 240, 244, 248, 252,
+    0, 104, 112, 116, 120, 124, 126, 126, 0, 232, 240, 244, 248, 252, 254, 254,
+    0, 112, 120, 124, 126, 126, 126, 126, 0, 240, 248, 252, 254, 254, 254, 254,
+    0, 120, 126, 126, 126, 126, 126, 126, 0, 248, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254,
+    0, 126, 126, 126, 126, 126, 126, 126, 0, 254, 254, 254, 254, 254, 254, 254
+};
+
+// 256 values (8 MXFP4 blocks) per block, 32 threads: thread tid owns block tid%8, quarter tid/8.
+__global__ void dequant_mxfp4_fp8_kernel(const void* __restrict__ vx, uint8_t* __restrict__ y, int64_t nchk) {
+    const int64_t i = (int64_t) blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (i >= nchk) return;
+    const int lane = threadIdx.x & 31;
+    const block_mxfp4* x = (const block_mxfp4*) vx + i * (QK_K / QK_MXFP4);
+    const int ib = lane % 8, il = lane / 8;
+    const unsigned scl = (unsigned) x[ib].e << 4;
+    uint8_t* o = y + i * QK_K + 32 * ib;
+    for (int j = 0; j < 4; ++j) {
+        const int iqs = 4 * il + j;
+        const uint8_t by = x[ib].qs[iqs];
+        o[iqs] = k_mxfp4_fp8_lut_dq[scl | (by & 0xF)];
+        o[iqs + 16] = k_mxfp4_fp8_lut_dq[scl | (by >> 4)];
+    }
+}
+
+// gate/up: superblock i of a role matrix (n_embd/256 per row) -> interleaved row 2r + parity, the layout
+// iq_dequant_gu_f16 writes and swiglu_interleaved reads.
+__global__ void dequant_gu_mxfp4_fp8_kernel(const void* __restrict__ gate, const void* __restrict__ up, int64_t per_row,
+                                            uint8_t* __restrict__ y, int64_t nchk) {
+    const int64_t i = (int64_t) blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (i >= nchk) return;
+    const int lane = threadIdx.x & 31;
+    const int parity = blockIdx.y;
+    const int64_t r = i / per_row, c = i % per_row;
+    uint8_t* o = y + ((2 * r + parity) * per_row + c) * QK_K;
+    const block_mxfp4* x = (const block_mxfp4*) (parity ? up : gate) + i * (QK_K / QK_MXFP4);
+    const int ib = lane % 8, il = lane / 8;
+    const unsigned scl = (unsigned) x[ib].e << 4;
+    o += 32 * ib;
+    for (int j = 0; j < 4; ++j) {
+        const int iqs = 4 * il + j;
+        const uint8_t by = x[ib].qs[iqs];
+        o[iqs] = k_mxfp4_fp8_lut_dq[scl | (by & 0xF)];
+        o[iqs + 16] = k_mxfp4_fp8_lut_dq[scl | (by >> 4)];
+    }
+}
+
+// fuses swiglu_interleaved + quantize_fp8_rows(H): silu in fp32 straight to E4M3 with its row
+// amax, one kernel instead of two passes plus the fp16 H round-trip. Same __expf math as
+// swiglu_il_kernel; the fp16 intermediate rounding is skipped (<=1 ulp vs the two-step path,
+// noise-level into the down GEMM). had_d layers keep the old path (rotation needs fp16 H).
+__global__ void fused_swiglu_quant_fp8_kernel(const float* __restrict__ gu, int64_t n,
+                                              uint8_t* __restrict__ y, float* __restrict__ scale) {
+    const int64_t r = blockIdx.x;
+    if (r >= n) return;
+    const float* row = gu + r * 1280;
+    __shared__ float hh[640];
+    __shared__ float red[256];
+    float m = 0.0f;
+    for (int k = threadIdx.x; k < 640; k += blockDim.x) {
+        const float g = row[2 * k], u = row[2 * k + 1];
+        const float h = g / (1.0f + __expf(-g)) * u;
+        hh[k] = h;
+        m = fmaxf(m, fabsf(h));
+    }
+    red[threadIdx.x] = m;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (threadIdx.x < s) red[threadIdx.x] = fmaxf(red[threadIdx.x], red[threadIdx.x + s]);
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        const float sc = red[0] > 0.0f ? red[0] / 448.0f : 1.0f;
+        scale[r] = sc;
+        red[0] = 1.0f / sc;
+    }
+    __syncthreads();
+    const float inv = red[0];
+    uint8_t* yr = y + r * 640;
+    for (int k = threadIdx.x; k < 640; k += blockDim.x) yr[k] = f32_to_e4m3(hh[k] * inv);
+}
+
+// One block per row: dynamic per-row E4M3 quantization (vLLM's per-token FP8 activation).  `scale[r]` is what the
+// GEMM's epilogue multiplies back in.
+__global__ void quantize_fp8_rows_kernel(const __half* __restrict__ x, int64_t cols, uint8_t* __restrict__ y,
+                                         float* __restrict__ scale) {
+    const int64_t r = blockIdx.x;
+    const __half* xr = x + r * cols;
+    uint8_t* yr = y + r * cols;
+    __shared__ float red[256];
+    float m = 0.0f;
+    for (int i = threadIdx.x; i < cols; i += blockDim.x) m = fmaxf(m, fabsf(__half2float(xr[i])));
+    red[threadIdx.x] = m;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (threadIdx.x < s) red[threadIdx.x] = fmaxf(red[threadIdx.x], red[threadIdx.x + s]);
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        const float sc = red[0] > 0.0f ? red[0] / 448.0f : 1.0f;
+        scale[r] = sc;
+        red[0] = 1.0f / sc;
+    }
+    __syncthreads();
+    const float inv = red[0];
+    for (int i = threadIdx.x; i < cols; i += blockDim.x) yr[i] = f32_to_e4m3(__half2float(xr[i]) * inv);
+}
+
+void iq_dequant_mxfp4_fp8(int t, const void* src, int64_t n, uint8_t* dst, void* stream) {
+    if (t != 39 || n % 256 != 0) {
+        std::fprintf(stderr, "iq_dequant_mxfp4_fp8: type %d / %lld\n", t, (long long) n);
+        std::exit(1);
+    }
+    dequant_mxfp4_fp8_kernel<<<(unsigned) ((n / 256 + 7) / 8), 256, 0, (cudaStream_t) stream>>>(src, dst, n / 256);
+    check("iq_dequant_mxfp4_fp8");
+}
+
+void iq_dequant_gu_mxfp4_fp8(int t, const void* gate, const void* up, int64_t n_ff, int64_t n_embd, uint8_t* dst,
+                             void* stream) {
+    if (t != 39 || n_embd % 256 != 0) {
+        std::fprintf(stderr, "iq_dequant_gu_mxfp4_fp8: type %d / %lld\n", t, (long long) n_embd);
+        std::exit(1);
+    }
+    const int64_t per_row = n_embd / 256;
+    dequant_gu_mxfp4_fp8_kernel<<<dim3((unsigned) ((n_ff * per_row + 7) / 8), 2), 256, 0, (cudaStream_t) stream>>>(gate, up, per_row, dst, n_ff * per_row);
+    check("iq_dequant_gu_mxfp4_fp8");
+}
+
+
+// ---- STRATA_FP8_STATS=1: real-activation crush census for the FP8 repair (hypothesis 1).
+// Env-gated; when off this is one getenv at first call and zero behavior change.
+// Tallies over every quantize_fp8_rows / fused_swiglu_quant_fp8 call: rows, elements,
+// E4M3-zero codes whose float input is nonzero (signal crushed to zero), saturated codes,
+// NaN codes, plus a log2 histogram of per-row amax (= scale*448, skipped for all-zero rows).
+// Dumped to stderr every 20000 calls and at process exit.
+namespace fp8stats {
+__device__ unsigned long long g_rows = 0;
+__device__ unsigned long long g_elems = 0;
+__device__ unsigned long long g_crushed = 0;
+__device__ unsigned long long g_sats = 0;
+__device__ unsigned long long g_nans = 0;
+__device__ unsigned long long g_amax_hist[32] = {};
+__global__ void census_kernel(const __half* __restrict__ x, const uint8_t* __restrict__ y,
+                              const float* __restrict__ scale, int64_t rows, int64_t cols) {
+    const int64_t r = blockIdx.x;
+    if (r >= rows) return;
+    __shared__ unsigned long long red[256];
+    __shared__ unsigned long long b_e, b_c, b_s, b_n;
+    unsigned long long c = 0, s = 0, n = 0, e = 0;
+    const uint8_t* yr = y + r * cols;
+    for (int64_t i = threadIdx.x; i < cols; i += blockDim.x) {
+        const uint8_t code = yr[i];
+        const uint8_t m = (uint8_t)(code & 0x7Fu);
+        ++e;
+        if (m == 0) {
+            if (x == nullptr || fabsf(__half2float(x[r * cols + i])) > 0.0f) ++c;
+        } else if (m == 0x7Eu) ++s;
+        else if (m == 0x7Fu) ++n;
+    }
+    red[threadIdx.x] = e; __syncthreads();
+    for (int st = 128; st > 0; st >>= 1) {
+        if (threadIdx.x < st) red[threadIdx.x] += red[threadIdx.x + st];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) b_e = red[0];
+    red[threadIdx.x] = c; __syncthreads();
+    for (int st = 128; st > 0; st >>= 1) {
+        if (threadIdx.x < st) red[threadIdx.x] += red[threadIdx.x + st];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) b_c = red[0];
+    red[threadIdx.x] = s; __syncthreads();
+    for (int st = 128; st > 0; st >>= 1) {
+        if (threadIdx.x < st) red[threadIdx.x] += red[threadIdx.x + st];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) b_s = red[0];
+    red[threadIdx.x] = n; __syncthreads();
+    for (int st = 128; st > 0; st >>= 1) {
+        if (threadIdx.x < st) red[threadIdx.x] += red[threadIdx.x + st];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        b_n = red[0];
+        atomicAdd(&g_elems, b_e);
+        atomicAdd(&g_crushed, b_c);
+        atomicAdd(&g_sats, b_s);
+        atomicAdd(&g_nans, b_n);
+        atomicAdd(&g_rows, 1ULL);
+        if (b_e > b_c) {
+            const float amax = scale[r] * 448.0f;
+            int ee = 0;
+            frexpf(amax > 0.0f ? amax : 1.0f, &ee);
+            int bin = ee - 1 + 10;
+            if (bin < 0) bin = 0;
+            if (bin > 31) bin = 31;
+            atomicAdd(&g_amax_hist[bin], 1ULL);
+        }
+    }
+}
+inline bool enabled() {
+    static int on = -1;
+    if (on < 0) {
+        const char* v = std::getenv("STRATA_FP8_STATS");
+        on = (v != nullptr && v[0] == '1') ? 1 : 0;
+    }
+    return on == 1;
+}
+template <typename T>
+inline void symcpy(T* dst, const T& sym, bool& ok) {
+    void* addr = nullptr;
+    if (hipGetSymbolAddress(&addr, sym) != cudaSuccess) { ok = false; return; }
+    if (cudaMemcpy((void*)dst, addr, sizeof(T), cudaMemcpyDeviceToHost) != cudaSuccess) ok = false;
+}
+inline void dump() {
+    unsigned long long rows = 0, elems = 0, crushed = 0, sats = 0, nans = 0;
+    unsigned long long hist[32] = {};
+    bool ok = true;
+    symcpy(&rows, g_rows, ok);
+    symcpy(&elems, g_elems, ok);
+    symcpy(&crushed, g_crushed, ok);
+    symcpy(&sats, g_sats, ok);
+    symcpy(&nans, g_nans, ok);
+    {
+        void* addr = nullptr;
+        if (hipGetSymbolAddress(&addr, g_amax_hist) != cudaSuccess) ok = false;
+        else if (cudaMemcpy((void*)hist, addr, sizeof(hist), cudaMemcpyDeviceToHost) != cudaSuccess) ok = false;
+    }
+    if (!ok) { std::fprintf(stderr, "[fp8stats] dump memcpy FAILED\n"); return; }
+    std::fprintf(stderr, "[fp8stats] rows=%llu elems=%llu crushed=%llu (%.4f%%) sat=%llu nan=%llu\n",
+                 rows, elems, crushed, elems ? 100.0 * (double)crushed / (double)elems : 0.0, sats, nans);
+    std::fprintf(stderr, "[fp8stats] amax_hist(log2 bins -10..21):");
+    for (int i = 0; i < 32; ++i) std::fprintf(stderr, " %llu", hist[i]);
+    std::fprintf(stderr, "\n");
+}
+inline void maybe_census(const void* x, const uint8_t* y, const float* scale,
+                         int64_t rows, int64_t cols, void* stream) {
+    static int calls = 0;
+    static bool reg = false;
+    if (!enabled()) return;
+    if (!reg) { std::fprintf(stderr, "[fp8stats] armed\n"); std::atexit(dump); reg = true; }
+    census_kernel<<<(unsigned)rows, 256, 0, (cudaStream_t)stream>>>(
+        (const __half*)x, y, scale, rows, cols);
+    check("fp8_census");
+    if (++calls % 100 == 0) dump();
+}
+}  // namespace fp8stats
+
+void fused_swiglu_quant_fp8(const float* gu, int64_t n, uint8_t* y, float* scale, void* stream) {
+    if (n <= 0) return;
+    fused_swiglu_quant_fp8_kernel<<<(unsigned) n, 256, 0, (cudaStream_t) stream>>>(gu, n, y, scale);
+    check("fused_swiglu_quant_fp8");
+    fp8stats::maybe_census(nullptr, y, scale, n, 640, stream);
+}
+void quantize_fp8_rows(const void* x, int64_t rows, int64_t cols, uint8_t* y, float* scale, void* stream) {
+    if (rows <= 0 || cols <= 0) return;
+    quantize_fp8_rows_kernel<<<(unsigned) rows, 256, 0, (cudaStream_t) stream>>>((const __half*) x, cols, y, scale);
+    check("quantize_fp8_rows");
+    fp8stats::maybe_census(x, y, scale, rows, cols, stream);
 }
 
 // A bad block is a pack or caller error (expert_layout_load already refuses a block that does not divide the expert
@@ -6346,7 +6948,8 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const bool v1 = g_grouped_v1;
     const int64_t gy = (v1 || grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups;
     const int gu_rows = (!g_old_kernels && !g_no_sub16_gu && L.n_embd == 2560 && gu_split(L.gu_type) &&
-                         gu_qk(L.gu_type) != 128 && L.gu_type != 12 && L.gu_type != 13) ? 16 : GU_ROWS;   // qk 128 (APR trellis): no sub-16 rows, see launch_gu
+                         gu_qk(L.gu_type) != 128 && L.gu_type != 12 && L.gu_type != 13 &&
+                         (L.n_embd / gu_qk(L.gu_type)) * gu_ipb(L.gu_type) == 80) ? 16 : GU_ROWS;   // qk 128 (APR trellis): no sub-16 rows, see launch_gu
     const dim3 ggu((unsigned) ((2 * L.n_ff + gu_rows - 1) / gu_rows), (unsigned) gy);
 #if STRATA_EXP_LAYOUTS
 #if defined(STRATA_HIP_GFX906)
