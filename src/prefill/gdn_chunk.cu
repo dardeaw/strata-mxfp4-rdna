@@ -25,7 +25,7 @@
 namespace strata::prefill {
 namespace {
 
-constexpr int S = 128, HK = 16, HV = 48, C = 10240;  // the geometry of src/prefill/kernels.cu
+constexpr int S = 128, HK = 16, HV = 32, C = 8192;  // the geometry of src/prefill/kernels.cu
 constexpr int CH = 64;                               // tokens per chunk (the reference's chunk)
 constexpr int NS = 32;                               // value columns per fwd CTA
 constexpr int NSE = S / NS;                          // 4 slices per head
