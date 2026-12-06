@@ -2527,6 +2527,8 @@ template<> struct EdGrid<21> { static constexpr int words = 1024;
         for (int i = tid; i < 512; i += 256) s[i] = iq3s_grid[i];
         stage_iq3s_masks(s, tid, 256);
     } };
+template<> struct EdGrid<39> { static constexpr int words = 1;
+    __device__ static void copy(uint32_t*, int) {} };
 
 // One entry's q8_1 row (XB blocks of 36 bytes, 4-byte aligned) into shared memory as entry c: the 8 words of block k
 // in planes (HALVES: s_u[(2 c + h) XB + k] = words 4h..4h+3, two 16-byte loads per call, conflict-free over 16
@@ -2613,6 +2615,55 @@ __device__ __forceinline__ void ed_gu_rows(const uint8_t* const* wr, const int4*
         }
 }
 
+// MXFP4 (TG=39, N=2048, 64 blocks/row): 16 lanes x 4 blocks/lane = 64 blocks/row
+template<int R, int NC>
+__device__ __forceinline__ void ed_gu_mxfp4_rows(const uint8_t* const* wr, const int4* __restrict__ s_u,
+                                                 const float* __restrict__ s_ds, int t, float (&s)[R][NC]) {
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int c = 0; c < NC; ++c) s[r][c] = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int k = t + 16 * j;
+        int2 v[R][4];
+        float dw[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const block_mxfp4* bq = (const block_mxfp4*) wr[r] + k;
+            dw[r] = e8m0_to_fp32_half(bq->e);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) v[r][i] = get_int_from_table_16(get_int_b1(bq->qs, i), kvalues_mxfp4);
+        }
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            int u[8];
+            ed_load_u<64>(s_u, c, k, u);
+            const float d8 = s_ds[c * 64 + k];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                int sumi = 0;
+                sumi = ggml_cuda_dp4a(v[r][0].x, u[0], sumi);
+                sumi = ggml_cuda_dp4a(v[r][0].y, u[4], sumi);
+                sumi = ggml_cuda_dp4a(v[r][1].x, u[1], sumi);
+                sumi = ggml_cuda_dp4a(v[r][1].y, u[5], sumi);
+                sumi = ggml_cuda_dp4a(v[r][2].x, u[2], sumi);
+                sumi = ggml_cuda_dp4a(v[r][2].y, u[6], sumi);
+                sumi = ggml_cuda_dp4a(v[r][3].x, u[3], sumi);
+                sumi = ggml_cuda_dp4a(v[r][3].y, u[7], sumi);
+                s[r][c] += (dw[r] * d8) * (float) sumi;
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) s[r][c] += __shfl_xor_sync(0xffffffffu, s[r][c], o);
+        }
+}
+
 // gate/up: 16 sub-warps of 16 lanes, R rows each = 16 R rows per pass, `rb` rows per block (a multiple of 16 R; 2 n_ff
 // is one too, so a pass is whole or absent for the entire block).  Group stride as native_gu_multi_kernel.
 template<int TG, int R, int MINB>
@@ -2629,8 +2680,9 @@ __global__ void __launch_bounds__(256, MINB) expdec_gu_kernel(
                                                                             float* __restrict__ gate, float* __restrict__ up, int rb) {
     const int ng = *n_groups;
     if (blockIdx.y >= ng) return;
-    __shared__ alignas(16) int4 s_u[ED_NC * 2 * ED_XB];
-    __shared__ float s_ds[ED_NC * ED_XB];
+    constexpr int XB = (TG == 39) ? 64 : ED_XB;
+    __shared__ alignas(16) int4 s_u[ED_NC * 2 * XB];
+    __shared__ float s_ds[ED_NC * XB];
     STRATA_SHARED_ALIGN16_U32(s_grid_buf, EdGrid<TG>::words);
     const int tid = threadIdx.x;
     EdGrid<TG>::copy(s_grid_buf, tid);   // visible after the staging's iq_sync_lds
@@ -2643,7 +2695,7 @@ __global__ void __launch_bounds__(256, MINB) expdec_gu_kernel(
         for (int e = e0; e < e1; e += ED_NC) {
             const int n = min(ED_NC, e1 - e);
             if (g > (int) blockIdx.y || e > e0) iq_sync_lds();
-            for (int c = 0; c < n; ++c) ed_stage_entry<ED_XB, true>(s_u, s_ds, c, xq + (size_t) ent_tok[e + c] * ED_XB, tid);
+            for (int c = 0; c < n; ++c) ed_stage_entry<XB, true>(s_u, s_ds, c, xq + (size_t) ent_tok[e + c] * XB, tid);
             iq_sync_lds();
             for (int p = 0; p * 16 * R < rb; ++p) {
                 const int row0 = row_base + p * 16 * R + sw * R;
@@ -2657,7 +2709,8 @@ __global__ void __launch_bounds__(256, MINB) expdec_gu_kernel(
                 auto run = [&](auto nc) {
                     constexpr int NC = decltype(nc)::value;
                     float s[R][NC];
-                    ed_gu_rows<TG, R, NC>(wr, s_u, s_ds, s_grid_buf, t, s);
+                    if constexpr (TG == 39) ed_gu_mxfp4_rows<R, NC>(wr, s_u, s_ds, t, s);
+                    else ed_gu_rows<TG, R, NC>(wr, s_u, s_ds, s_grid_buf, t, s);
 #pragma unroll
                     for (int c = 0; c < NC; ++c)
                         if (t == c)
@@ -4158,6 +4211,7 @@ int expdec_r() { return g_expdec_r == 2 ? 2 : 1; }
 int expdec_dr() { return g_expdec_dr == 1 || g_expdec_dr == 2 ? g_expdec_dr : 4; }
 
 bool expdec_gu_ok(const NativeExpertLayout& L) {
+    if (L.gu_type == 39) return L.n_embd == 2048 && L.n_ff % 64 == 0 && L.n_ff > 0;
     const bool fmt = L.gu_type == 16 || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22;
     return fmt && L.n_embd == 32 * ED_XB && L.n_ff % 64 == 0 && L.n_ff > 0;
 }
@@ -4243,6 +4297,7 @@ bool expdec_gu(const NativeExpertLayout& L, int64_t gy, int64_t cap_groups, cuda
         case 17: expdec_gu_t<17>(gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
         case 18: expdec_gu_t<18>(gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
         case 21: expdec_gu_t<21>(gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        case 39: expdec_gu_t<39>(gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
         default: expdec_gu_t<22>(gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
     }
     return true;
@@ -5813,11 +5868,11 @@ __global__ void fused_swiglu_quant_fp8_kernel(const float* __restrict__ gu, int6
                                               uint8_t* __restrict__ y, float* __restrict__ scale) {
     const int64_t r = blockIdx.x;
     if (r >= n) return;
-    const float* row = gu + r * 1280;
-    __shared__ float hh[640];
+    const float* row = gu + r * 1024;
+    __shared__ float hh[512];
     __shared__ float red[256];
     float m = 0.0f;
-    for (int k = threadIdx.x; k < 640; k += blockDim.x) {
+    for (int k = threadIdx.x; k < 512; k += blockDim.x) {
         const float g = row[2 * k], u = row[2 * k + 1];
         const float h = g / (1.0f + __expf(-g)) * u;
         hh[k] = h;
@@ -5836,8 +5891,8 @@ __global__ void fused_swiglu_quant_fp8_kernel(const float* __restrict__ gu, int6
     }
     __syncthreads();
     const float inv = red[0];
-    uint8_t* yr = y + r * 640;
-    for (int k = threadIdx.x; k < 640; k += blockDim.x) yr[k] = f32_to_e4m3(hh[k] * inv);
+    uint8_t* yr = y + r * 512;
+    for (int k = threadIdx.x; k < 512; k += blockDim.x) yr[k] = f32_to_e4m3(hh[k] * inv);
 }
 
 // One block per row: dynamic per-row E4M3 quantization (vLLM's per-token FP8 activation).  `scale[r]` is what the
