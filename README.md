@@ -2,7 +2,7 @@
 
 Branch of `strata-mxfp4-rdna` adapted and tuned for **Qwen4-35B-A3B-MXFP4_MOE** (`N=2048, HC=4, D=8192, LR=256, K=8, NE=256, n_ff=512, HV=32`, 16-head QSA) with **DFlash2** (`RadixArk/Qwen4-35B-A3B-Dflash2`) on AMD RDNA4 (`gfx1201`).
 
-## Key Changes (`v0.3.0` / engine `0.1.61`)
+## Key Changes (`v0.3.1` / engine `0.1.62`)
 
 - **Model & QSA Geometry**: Updated architecture dimensions (`N=2048, D=8192, LR=256, K=8, NE=256, n_ff=512`, 16-head QSA) across core, prefill, and CUDA/HIP kernels.
 - **Prefill (`hipBLASLt` heuristic + Fused INT8 MMQ)**:
@@ -26,15 +26,15 @@ Measured with `bench_qwen4.py qwen4-35b --quick` (`--kv q4_sym`, `--max-context 
 | 8K (`6,618` tok) | **3,816.4 tok/s** | 1.8 s |
 | 16K (`13,104` tok) | **4,154.6 tok/s** | 3.2 s |
 | 32K (`26,147` tok) | **4,075.3 tok/s** | 6.5 s |
-| 65K (`52,483` tok) | **4,196.5 tok/s** | 12.6 s |
-| 131K (`104,371` tok) | **4,198.0 tok/s** | 25.0 s |
+| 65K (`52,487` tok) | **4,320.9 tok/s** | 12.3 s |
+| 131K (`104,368` tok) | **4,339.9 tok/s** | 24.2 s |
 
 | Decode Scenario | Speed |
 |---|---:|
 | `short` | **65.70 tok/s** |
 | `prose` | **68.70 tok/s** |
 | `code` | **93.30 tok/s** |
-| `json` | **119.20 tok/s** |
+| `json` | **120.80 tok/s** |
 
 ## Quick Build & Run
 
