@@ -58,6 +58,13 @@ __device__ __forceinline__ int get_int_b2(const void* x, const int& i32) {
     return x32;
 }
 __device__ __forceinline__ int get_int_b4(const void* x, const int& i32) { return ((const int*) x)[i32]; }
+__device__ __forceinline__ int get_int_b1(const void* x, const int& i32) {
+    const uint8_t* x8 = (const uint8_t*) x;
+    return x8[4 * i32 + 0] | (x8[4 * i32 + 1] << 8) | (x8[4 * i32 + 2] << 16) | (x8[4 * i32 + 3] << 24);
+}
+__device__ __forceinline__ float e8m0_to_fp32_half(uint8_t e) {
+    return __uint_as_float(e < 2 ? 0x00200000u << e : (uint32_t) (e - 1) << 23);
+}
 __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
     const uint32_t p = __popc(v) & 1;
     const uint32_t s = v ^ p << 7;
@@ -875,8 +882,24 @@ template<> struct Fmt<17> { static constexpr int qk = 256, ipb = 8, step = 2;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq2_xs_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<18> { static constexpr int qk = 256, ipb = 8, step = 2;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq3_xxs_q8_1(v, y, kbx, iqs); } };
+__device__ __forceinline__ float vec_dot_mxfp4_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+                                                    const int& kbx, const int& iqs) {
+    const block_mxfp4* bq4 = (const block_mxfp4*) vbq + kbx;
+    const int* q8 = (const int*) bq8_1->qs + iqs;
+    int sumi = 0;
+#pragma unroll
+    for (int l = 0; l < 2; ++l) {
+        const int aux_q4 = get_int_b1(bq4->qs, iqs + l);
+        const int2 v = get_int_from_table_16(aux_q4, kvalues_mxfp4);
+        sumi = ggml_cuda_dp4a(v.x, q8[l + 0], sumi);
+        sumi = ggml_cuda_dp4a(v.y, q8[l + 4], sumi);
+    }
+    return e8m0_to_fp32_half(bq4->e) * __low2float(bq8_1->ds) * sumi;
+}
 template<> struct Fmt<20> { static constexpr int qk = 32, ipb = 2, step = 2;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq4_nl_q8_1(v, y, kbx, iqs); } };
+template<> struct Fmt<39> { static constexpr int qk = 32, ipb = 2, step = 2;
+    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_mxfp4_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<21> { static constexpr int qk = 256, ipb = 8, step = 2;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq3_s_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<23> { static constexpr int qk = 256, ipb = 8, step = 4;
@@ -925,18 +948,18 @@ STRATA_TQP_FMT(149)
 // The formats of each role, one list each so a type cannot be in one switch and missing from another.  Every
 // entry is a kernel template for each CUDA architecture of the build, hence two lists rather than one.
 #ifdef STRATA_Q6K_EXPERTS   // opt-in build (-DSTRATA_Q6K_EXPERTS=ON): one more instance per kernel, loaded at start
-#define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(14) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(147) X(148) X(149)
+#define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(20) X(39) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(14) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(147) X(148) X(149)
 #else
-#define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(147) X(148) X(149)
+#define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(20) X(39) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(147) X(148) X(149)
 #endif
 // Q5_K / Q6_K downs: Qwen3.6-35B-A3B (FF 512, whole 256-blocks per row); Flash-Next's FF 640 never selects them
 // Q4_K / IQ3_XXS / IQ3_S / Q3_K / Q2_K as well: Unsloth UD-* and heretic down experts
 #ifdef STRATA_Q6K_EXPERTS
-#define STRATA_D_FMTS(X) X(18) X(20) X(21) X(23) X(42) X(7) X(6) X(10) X(11) X(12) X(2) X(3) X(8) X(13) X(14) X(40) X(144) X(146) X(147) X(148) X(149)
+#define STRATA_D_FMTS(X) X(18) X(20) X(39) X(21) X(23) X(42) X(7) X(6) X(10) X(11) X(12) X(2) X(3) X(8) X(13) X(14) X(40) X(144) X(146) X(147) X(148) X(149)
 #else
-#define STRATA_D_FMTS(X) X(18) X(20) X(21) X(23) X(42) X(7) X(6) X(10) X(11) X(12) X(2) X(3) X(8) X(13) X(40) X(144) X(146) X(147) X(148) X(149)
+#define STRATA_D_FMTS(X) X(18) X(20) X(39) X(21) X(23) X(42) X(7) X(6) X(10) X(11) X(12) X(2) X(3) X(8) X(13) X(40) X(144) X(146) X(147) X(148) X(149)
 #endif
-#define STRATA_MMVQ_FMTS(X) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(146) X(147) X(148) X(149)
+#define STRATA_MMVQ_FMTS(X) X(16) X(17) X(18) X(20) X(39) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(146) X(147) X(148) X(149)
 template<> struct Fmt<40> { static constexpr int qk = 64, ipb = 2, step = 4;     // NVFP4: 2 calls of 32 values
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_nvfp4_q8_1(v, y, kbx, iqs); } };
 
@@ -1308,6 +1331,22 @@ template<> struct Split<20> {   // IQ4_NL
         sumi = ggml_cuda_dp4a(r.v[1].y, p1.y, sumi);
         const float d = r.dw * d8;
         return d * sumi;
+    }
+};
+template<> inline constexpr bool kSplit<39> = true;
+template<> struct Split<39> {
+    using W = Split<20>::W;
+    template<bool STAGE_GRID = false>
+    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
+        const block_mxfp4* bq4 = (const block_mxfp4*) vbq + kbx;
+        W r;
+#pragma unroll
+        for (int l = 0; l < 2; ++l) r.v[l] = get_int_from_table_16(get_int_b1(bq4->qs, iqs + l), kvalues_mxfp4);
+        r.dw = e8m0_to_fp32_half(bq4->e);
+        return r;
+    }
+    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+        return Split<20>::apply(r, bq8_1, iqs);
     }
 };
 template<> inline constexpr bool kSplit<23> = true;
@@ -2681,6 +2720,8 @@ template<> struct EdGrid<21> { static constexpr int words = 1024;
         for (int i = tid; i < 512; i += 256) s[i] = iq3s_grid[i];
         stage_iq3s_masks(s, tid, 256);
     } };
+template<> struct EdGrid<39> { static constexpr int words = 1;
+    __device__ static void copy(uint32_t*, int) {} };
 
 // One entry's q8_1 row (XB blocks of 36 bytes, 4-byte aligned) into shared memory as entry c: the 8 words of block k
 // in planes (HALVES: s_u[(2 c + h) XB + k] = words 4h..4h+3, two 16-byte loads per call, conflict-free over 16
@@ -2767,6 +2808,55 @@ __device__ __forceinline__ void ed_gu_rows(const uint8_t* const* wr, const int4*
         }
 }
 
+// MXFP4 (TG=39, N=2048, 64 blocks/row): 16 lanes x 4 blocks/lane = 64 blocks/row
+template<int R, int NC>
+__device__ __forceinline__ void ed_gu_mxfp4_rows(const uint8_t* const* wr, const int4* __restrict__ s_u,
+                                                 const float* __restrict__ s_ds, int t, float (&s)[R][NC]) {
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int c = 0; c < NC; ++c) s[r][c] = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int k = t + 16 * j;
+        int2 v[R][4];
+        float dw[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const block_mxfp4* bq = (const block_mxfp4*) wr[r] + k;
+            dw[r] = e8m0_to_fp32_half(bq->e);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) v[r][i] = get_int_from_table_16(get_int_b1(bq->qs, i), kvalues_mxfp4);
+        }
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            int u[8];
+            ed_load_u<64>(s_u, c, k, u);
+            const float d8 = s_ds[c * 64 + k];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                int sumi = 0;
+                sumi = ggml_cuda_dp4a(v[r][0].x, u[0], sumi);
+                sumi = ggml_cuda_dp4a(v[r][0].y, u[4], sumi);
+                sumi = ggml_cuda_dp4a(v[r][1].x, u[1], sumi);
+                sumi = ggml_cuda_dp4a(v[r][1].y, u[5], sumi);
+                sumi = ggml_cuda_dp4a(v[r][2].x, u[2], sumi);
+                sumi = ggml_cuda_dp4a(v[r][2].y, u[6], sumi);
+                sumi = ggml_cuda_dp4a(v[r][3].x, u[3], sumi);
+                sumi = ggml_cuda_dp4a(v[r][3].y, u[7], sumi);
+                s[r][c] += (dw[r] * d8) * (float) sumi;
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) s[r][c] += __shfl_xor_sync(0xffffffffu, s[r][c], o);
+        }
+}
+
 // gate/up: 16 sub-warps of 16 lanes, R rows each = 16 R rows per pass, `rb` rows per block (a multiple of 16 R; 2 n_ff
 // is one too, so a pass is whole or absent for the entire block).  Group stride as native_gu_multi_kernel.
 template<int TG, int R, int MINB>
@@ -2783,8 +2873,9 @@ __global__ void __launch_bounds__(256, MINB) expdec_gu_kernel(
                                                                             float* __restrict__ gate, float* __restrict__ up, int rb) {
     const int ng = *n_groups;
     if (blockIdx.y >= ng) return;
-    STRATA_SHARED_ALIGN16(int4, s_u, ED_NC * 2 * ED_XB);
-    __shared__ float s_ds[ED_NC * ED_XB];
+    constexpr int XB = (TG == 39) ? 64 : ED_XB;
+    STRATA_SHARED_ALIGN16(int4, s_u, ED_NC * 2 * XB);
+    __shared__ float s_ds[ED_NC * XB];
     STRATA_SHARED_ALIGN16_U32(s_grid_buf, EdGrid<TG>::words);
     const int tid = threadIdx.x;
     EdGrid<TG>::copy(s_grid_buf, tid);   // visible after the staging's iq_sync_lds
@@ -2797,7 +2888,7 @@ __global__ void __launch_bounds__(256, MINB) expdec_gu_kernel(
         for (int e = e0; e < e1; e += ED_NC) {
             const int n = min(ED_NC, e1 - e);
             if (g > (int) blockIdx.y || e > e0) iq_sync_lds();
-            for (int c = 0; c < n; ++c) ed_stage_entry<ED_XB, true>(s_u, s_ds, c, xq + (size_t) ent_tok[e + c] * ED_XB, tid);
+            for (int c = 0; c < n; ++c) ed_stage_entry<XB, true>(s_u, s_ds, c, xq + (size_t) ent_tok[e + c] * XB, tid);
             iq_sync_lds();
             for (int p = 0; p * 16 * R < rb; ++p) {
                 const int row0 = row_base + p * 16 * R + sw * R;
@@ -2811,7 +2902,8 @@ __global__ void __launch_bounds__(256, MINB) expdec_gu_kernel(
                 auto run = [&](auto nc) {
                     constexpr int NC = decltype(nc)::value;
                     float s[R][NC];
-                    ed_gu_rows<TG, R, NC>(wr, s_u, s_ds, s_grid_buf, t, s);
+                    if constexpr (TG == 39) ed_gu_mxfp4_rows<R, NC>(wr, s_u, s_ds, t, s);
+                    else ed_gu_rows<TG, R, NC>(wr, s_u, s_ds, s_grid_buf, t, s);
 #pragma unroll
                     for (int c = 0; c < NC; ++c)
                         if (t == c)
@@ -3451,6 +3543,18 @@ __device__ void dq_q4_0(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     }
 }
 template<typename dst_t>
+__device__ void dq_mxfp4(const void* vx, int64_t ibs, dst_t* yy, int tid) {
+    const block_mxfp4* x = (const block_mxfp4*) vx + ibs * (QK_K / QK_MXFP4);
+    const int ib = tid % 8, il = tid / 8;
+    const float d = e8m0_to_fp32_half(x[ib].e);
+    dst_t* y = yy + 32 * ib;
+    for (int j = 0; j < 4; ++j) {
+        const int iqs = 4 * il + j;
+        y[iqs] = cvt<dst_t>(d * kvalues_mxfp4[x[ib].qs[iqs] & 0xf]);
+        y[iqs + 16] = cvt<dst_t>(d * kvalues_mxfp4[x[ib].qs[iqs] >> 4]);
+    }
+}
+template<typename dst_t>
 __device__ void dq_q4_1(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     const block_q4_1* x = (const block_q4_1*) vx + ibs * (QK_K / QK4_1);
     const int ib = tid % 8, il = tid / 8;
@@ -3583,6 +3687,7 @@ __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs,
         case 17: dq_iq2_xs(vx, ibs, y, tid); break;
         case 18: dq_iq3_xxs(vx, ibs, y, tid); break;
         case 20: dq_iq4_nl(vx, ibs, y, tid); break;
+        case 39: dq_mxfp4(vx, ibs, y, tid); break;
         case 21: dq_iq3_s(vx, ibs, y, tid); break;
         case 22: dq_iq2_s(vx, ibs, y, tid); break;
         case 29: dq_iq1_m(vx, ibs, y, tid); break;
@@ -3645,7 +3750,7 @@ __global__ void dequant_gu_kernel(int ty, const void* __restrict__ gate, const v
 
 // the types dq_dispatch dequantizes
 bool is_iq(int t) {
-    return t == 16 || t == 17 || t == 18 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 10 || t == 11 ||
+    return t == 16 || t == 17 || t == 18 || t == 20 || t == 39 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 10 || t == 11 ||
 #ifdef STRATA_Q6K_EXPERTS
            t == 12 || t == 13 || t == 14 || t == 7 || t == 6 || t == 2 || t == 3 || t == 8 || t == 40 || t == 144 || t == 145 || t == 146 || t == 147 || t == 148 || t == 149;
 #else
@@ -4377,6 +4482,7 @@ int expdec_r() { return g_expdec_r == 2 ? 2 : 1; }
 int expdec_dr() { return g_expdec_dr == 1 || g_expdec_dr == 2 ? g_expdec_dr : 4; }
 
 bool expdec_gu_ok(const NativeExpertLayout& L) {
+    if (L.gu_type == 39) return L.had_block == 0 && L.tail_off == 0 && L.n_embd == 2048 && L.n_ff % 64 == 0 && L.n_ff > 0;
     const bool fmt = L.gu_type == 16 || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22;
     return fmt && L.had_block == 0 && L.tail_off == 0 && L.n_embd == 32 * ED_XB && L.n_ff % 64 == 0 && L.n_ff > 0;
 }
@@ -4462,6 +4568,7 @@ bool expdec_gu(const NativeExpertLayout& L, int64_t gy, int64_t cap_groups, cuda
         case 17: expdec_gu_t<17>(gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
         case 18: expdec_gu_t<18>(gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
         case 21: expdec_gu_t<21>(gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        case 39: expdec_gu_t<39>(gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
         default: expdec_gu_t<22>(gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
     }
     return true;
@@ -5658,6 +5765,7 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
         case 17: return (size_t) (n / 256) * sizeof(block_iq2_xs);
         case 18: return (size_t) (n / 256) * sizeof(block_iq3_xxs);
         case 20: return (size_t) (n / 32) * sizeof(block_iq4_nl);
+        case 39: return (size_t) (n / 32) * sizeof(block_mxfp4);
         case 21: return (size_t) (n / 256) * sizeof(block_iq3_s);
         case 22: return (size_t) (n / 256) * sizeof(block_iq2_s);
         case 29: return (size_t) (n / 256) * sizeof(block_iq1_m);

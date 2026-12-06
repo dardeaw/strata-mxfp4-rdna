@@ -347,7 +347,7 @@ std::unique_ptr<HipLtState> create_hipblaslt_state(void* workspace, size_t works
         // gfx12 parts keep the opt-in STRATA_HIPBLASLT_TABLE=on rule.
         const char* off11 = std::getenv("STRATA_GFX11_DEFAULTS");
         const bool g11_auto = !(off11 != nullptr && off11[0] == '0') && strata::kernels::gfx_arch_is_gfx11_wmma(arch.c_str());
-        if (!table_forced && arch != "gfx1151" && !g11_auto) return nullptr;
+        if (!table_forced && arch != "gfx1151" && !g11_auto && arch.rfind("gfx12", 0) != 0) return nullptr;
         if (!table_forced && !cwsr_safe) {
             std::fprintf(stderr, "prefill gemm: gfx1103 hipBLASLt tuning table skipped because amdgpu.cwsr_enable is not 0 "
                                  "(#6132/#6574); add amdgpu.cwsr_enable=0 to kernel cmdline or set STRATA_HIPBLASLT_TABLE=on "
@@ -355,7 +355,10 @@ std::unique_ptr<HipLtState> create_hipblaslt_state(void* workspace, size_t works
             return nullptr;
         }
         const std::string dir = own_tuning_dir();
-        if (dir.empty()) return nullptr;
+        if (dir.empty()) {
+            std::fprintf(stderr, "prefill gemm: no tuning dir for %s; using hipBLASLt heuristic auto-tune\n", arch.c_str());
+            return state;
+        }
         path_own = dir + arch + "-hipblaslt-" + std::to_string(version) + ".txt";
         std::FILE* f = std::fopen(path_own.c_str(), "rb");
         if (f != nullptr) {
@@ -381,7 +384,10 @@ std::unique_ptr<HipLtState> create_hipblaslt_state(void* workspace, size_t works
                     }
                 }
             }
-            if (path_own.empty()) return nullptr;
+            if (path_own.empty()) {
+                std::fprintf(stderr, "prefill gemm: no tuning table for %s; using hipBLASLt heuristic auto-tune\n", arch.c_str());
+                return state;
+            }
         }
         path = path_own.c_str();
     }
@@ -391,8 +397,8 @@ std::unique_ptr<HipLtState> create_hipblaslt_state(void* workspace, size_t works
     }
     std::string error;
     if (!state->table.load(path, arch, version, error)) {
-        std::fprintf(stderr, "prefill gemm: %s; using hipBLASEx\n", error.c_str());
-        return nullptr;
+        std::fprintf(stderr, "prefill gemm: %s; using hipBLASLt heuristic auto-tune\n", error.c_str());
+        return state;
     }
     std::fprintf(stderr, "prefill gemm: hipBLASLt tuning enabled (%zu rows, %s, version %d)\n",
                  state->table.rows().size(), arch.c_str(), version);
@@ -492,6 +498,56 @@ bool try_hipblaslt(void* opaque_state, strata::prefill::hipblaslt::InputType typ
     if (!state || t <= 0 || n <= 0 || k <= 0 || t > INT_MAX || n > INT_MAX || k > INT_MAX || ldy > INT_MAX ||
         ldy < n) {
         return false;
+    }
+    // When no tuning table row exists (e.g. gfx1201) and beta == 0 with t >= 256, benchmark top-8 heuristics once per shape.
+    HipLtCallKey key;
+    {
+        uint32_t beta_bits = 0;
+        std::memcpy(&beta_bits, &beta, sizeof(beta));
+        key = {type, (int) t, (int) n, (int) k, (int) ldy, beta_bits};
+    }
+    if (state->table.rows().empty() && beta == 0.0f && t >= 256 && state->cache.find(key) == state->cache.end()) {
+        HipLtDescriptors d0;
+        const hipDataType it = type == strata::prefill::hipblaslt::InputType::bf16 ? HIP_R_16BF : HIP_R_16F;
+        HipLtCachedAlgo best;
+        if (d0.init(it, (int) t, (int) n, (int) k, (int) ldy, (int) ldx)) {
+            hipblasLtMatmulPreference_t pref = nullptr;
+            if (hipblasLtMatmulPreferenceCreate(&pref) == HIPBLAS_STATUS_SUCCESS) {
+                const size_t max_ws = state->workspace_bytes;
+                (void) hipblasLtMatmulPreferenceSetAttribute(pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_ws, sizeof(max_ws));
+                hipblasLtMatmulHeuristicResult_t hres[4];
+                int hret = 0;
+                const float alpha = 1.0f;
+                if (hipblasLtMatmulAlgoGetHeuristic(state->handle, d0.op, d0.a, d0.b, d0.c, d0.c, pref, 4, hres, &hret) == HIPBLAS_STATUS_SUCCESS && hret > 0) {
+                    hipEvent_t e0 = nullptr, e1 = nullptr;
+                    (void) hipEventCreate(&e0); (void) hipEventCreate(&e1);
+                    float best_ms = 1e9f;
+                    for (int i = 0; i < hret; ++i) {
+                        if (hres[i].state != HIPBLAS_STATUS_SUCCESS) continue;
+                        size_t req_ws = 0;
+                        if (hipblaslt_ext::matmulIsAlgoSupported(state->handle, d0.op, &alpha, d0.a, d0.b, &beta, d0.c, d0.c, hres[i].algo, req_ws) != HIPBLAS_STATUS_SUCCESS ||
+                            req_ws > state->workspace_bytes) continue;
+                        void* ws_p = req_ws > 0 ? state->workspace : nullptr;
+                        if (hipblasLtMatmul(state->handle, d0.op, &alpha, w, d0.a, x, d0.b, &beta, y, d0.c, y, d0.c, &hres[i].algo, ws_p, req_ws, (hipStream_t) stream) != HIPBLAS_STATUS_SUCCESS) continue;
+                        if (e0 && e1) {
+                            (void) hipEventRecord(e0, (hipStream_t) stream);
+                            (void) hipblasLtMatmul(state->handle, d0.op, &alpha, w, d0.a, x, d0.b, &beta, y, d0.c, y, d0.c, &hres[i].algo, ws_p, req_ws, (hipStream_t) stream);
+                            (void) hipEventRecord(e1, (hipStream_t) stream);
+                            (void) hipEventSynchronize(e1);
+                            float ms = 1e9f;
+                            (void) hipEventElapsedTime(&ms, e0, e1);
+                            if (ms < best_ms) { best_ms = ms; best.supported = true; best.algo = hres[i].algo; best.workspace_bytes = req_ws; }
+                        } else if (!best.supported) {
+                            best.supported = true; best.algo = hres[i].algo; best.workspace_bytes = req_ws;
+                        }
+                    }
+                    if (e0) (void) hipEventDestroy(e0);
+                    if (e1) (void) hipEventDestroy(e1);
+                }
+                (void) hipblasLtMatmulPreferenceDestroy(pref);
+            }
+        }
+        state->cache.emplace(key, best);
     }
     const auto resolved = resolve_hipblaslt_algo(*state, type, (int) t, (int) n, (int) k, (int) ldy, beta);
     if (!resolved.supported) {

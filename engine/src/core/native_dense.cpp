@@ -184,7 +184,7 @@ bool eligible(const strata::TensorInfo& tensor, bool include_ple_key) {
     // fallback.
     if (name == "blk.1.ple_key.weight")
         return include_ple_key && (tensor.type == 42 || tensor.type == 18 || tensor.type == 23 || tensor.type == 8);
-    static const char* suffixes[] = {".attn_qkv.weight", ".attn_gate.weight", ".ssm_out.weight",
+    static const char* suffixes[] = {".attn_qkv.weight", ".attn_gate.weight", ".attn_qkv_gate.weight", ".ssm_out.weight",
         ".attn_q.weight", ".attn_k.weight", ".attn_v.weight", ".attn_output.weight",
         ".ffn_gate_shexp.weight", ".ffn_up_shexp.weight", ".ffn_down_shexp.weight",
         // Include the split MLA query and KV projection weights.
@@ -273,6 +273,15 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
                     if (l < lb || l >= le) continue;
                 }
                 if (!seen.insert(tensor.name).second) continue;
+                if (tensor.name.ends_with(".attn_qkv_gate.weight")) {
+                    const std::string p = tensor.name.substr(0, tensor.name.size() - 20);
+                    for (const char* sn : {"attn_qkv.weight", "attn_gate.weight"}) {
+                        auto f2 = table.table_.find(p + sn);
+                        if (f2 == table.table_.end()) { err = "native dense: absent " + p + sn; return false; }
+                        total += alloc_bytes(strata::kernels::native_mmvq_weight_bytes(tensor.type, (int) f2->second.ne0, (int) f2->second.ne1));
+                    }
+                    continue;
+                }
                 auto found = table.table_.find(tensor.name);
                 if (found == table.table_.end()) {
                     err = "native dense: tensor absent from canonical table: " + tensor.name;
@@ -284,7 +293,7 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
                     continue;
                 }
                 if (!strata::kernels::native_mmvq_supported(tensor.type)) continue;
-                if (tensor.name == "blk.1.ple_key.weight" && !ref.quantized()) continue;
+                if (!ref.quantized()) continue;
                 if (!ref.quantized() || tensor.shape.size() != 2 ||
                     ref.ne0 <= 0 || ref.ne0 > INT_MAX || ref.ne1 <= 0 || ref.ne1 > INT_MAX ||
                     tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1) {
@@ -441,6 +450,27 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 if (!seen.insert(tensor.name).second) {
                     err = "native dense: duplicate tensor " + tensor.name; return false;
                 }
+                if (tensor.name.ends_with(".attn_qkv_gate.weight")) {
+                    const std::string p = tensor.name.substr(0, tensor.name.size() - 20);
+                    uint64_t boff = 0;
+                    for (const char* sn : {"attn_qkv.weight", "attn_gate.weight"}) {
+                        auto f2 = table.table_.find(p + sn);
+                        if (f2 == table.table_.end()) { err = "native dense: absent " + p + sn; return false; }
+                        auto& r2 = f2->second;
+                        const auto b2 = strata::kernels::native_mmvq_weight_bytes(tensor.type, (int) r2.ne0, (int) r2.ne1);
+                        void* alloc2 = nullptr;
+                        auto st2 = cudaMalloc(&alloc2, b2);
+                        DevicePtr d2(alloc2);
+                        if (st2 == cudaSuccess) st2 = cudaMemcpy(d2.get(), (const uint8_t*) gguf.tensor_data(tensor) + boff, b2, cudaMemcpyHostToDevice);
+                        if (st2 != cudaSuccess) { err = "native dense upload " + p + sn + ": " + cudaGetErrorString(st2); return false; }
+                        max_in = (std::max)(max_in, (int) r2.ne0);
+                        total += b2;
+                        allocated += alloc_bytes(b2);
+                        pending.push_back(Pending{&r2, tensor.type, b2, std::move(d2), DevicePtr()});
+                        boff += b2;
+                    }
+                    continue;
+                }
                 auto found = table.table_.find(tensor.name);
                 if (found == table.table_.end()) {
                     err = "native dense: tensor absent from canonical table: " + tensor.name; return false;
@@ -467,7 +497,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 }
                 if (!strata::kernels::native_mmvq_supported(tensor.type)) continue;
                 // #326: the pack keeps an unquantized (--compat-bf16) key, which the PLE reads from the arena
-                if (tensor.name == "blk.1.ple_key.weight" && !ref.quantized()) continue;
+                if (!ref.quantized()) continue;
                 if (!ref.quantized() || tensor.shape.size() != 2 ||
                     ref.ne0 <= 0 || ref.ne0 > INT_MAX || ref.ne1 <= 0 || ref.ne1 > INT_MAX ||
                     tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1) {
@@ -628,7 +658,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     }
             }
         }
-        if (pending.empty()) { err = "native dense: no supported GDN/QSA matrices in supplied shards"; return false; }
+        if (pending.empty()) return true;
         void* allocation = nullptr;
         const auto status = cudaMalloc(&allocation, strata::kernels::native_q8_1_bytes(max_in));
         DevicePtr scratch(allocation);
