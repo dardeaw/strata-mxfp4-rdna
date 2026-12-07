@@ -3000,6 +3000,56 @@ __device__ __forceinline__ void ed_d20_rows(const uint8_t* const* wr, const int2
             for (int o = 4; o > 0; o >>= 1) s[r][c] += __shfl_xor_sync(0xffffffffu, s[r][c], o);
 }
 
+// R MXFP4 down rows at n_ff 512 (16 blocks a row), lane t of a 16-lane sub-warp holds block t: the gate/up MXFP4 rows'
+// products ((e8m0 * d8) * sumi, the dp4a order of vec_dot_mxfp4_q8_1) and the same xor 8-4-2-1 tree as ed_gu_mxfp4_rows.
+template<int R, int NC>
+__device__ __forceinline__ void ed_d39_rows(const uint8_t* const* wr, const int4* __restrict__ s_u,
+                                            const float* __restrict__ s_ds, int t, float (&s)[R][NC]) {
+    // the default's two calls per lane: call k = t and call k + 16, each a HALF block (block k / 2, qs words 2 (k & 1) and
+    // +1, that is 16 values and vec_dot_mxfp4_q8_1's sum), the lane's two halves added, then the xor 8-4-2-1 tree
+    float acc[2][R][NC];
+#pragma unroll
+    for (int call = 0; call < 2; ++call) {
+        const int k = t + 16 * call;
+        const int kb = k >> 1;
+        const int odd = k & 1;   // runtime (the lane), so both halves are selected, never indexed
+        float dw[R];
+        int2 v0[R], v1[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const block_mxfp4* bq = (const block_mxfp4*) wr[r] + kb;
+            dw[r] = e8m0_to_fp32_half(bq->e);
+            v0[r] = get_int_from_table_16(get_int_b1(bq->qs, 2 * odd), kvalues_mxfp4);
+            v1[r] = get_int_from_table_16(get_int_b1(bq->qs, 2 * odd + 1), kvalues_mxfp4);
+        }
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            int u[8];
+            ed_load_u<16>(s_u, c, kb, u);
+            const int ua = odd ? u[2] : u[0], ub = odd ? u[3] : u[1];
+            const int uc = odd ? u[6] : u[4], ud = odd ? u[7] : u[5];
+            const float d8 = s_ds[c * 16 + kb];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                int sumi = 0;
+                sumi = ggml_cuda_dp4a(v0[r].x, ua, sumi);
+                sumi = ggml_cuda_dp4a(v0[r].y, uc, sumi);
+                sumi = ggml_cuda_dp4a(v1[r].x, ub, sumi);
+                sumi = ggml_cuda_dp4a(v1[r].y, ud, sumi);
+                acc[call][r][c] = (dw[r] * d8) * (float) sumi;
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            s[r][c] = acc[0][r][c] + acc[1][r][c];
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) s[r][c] += __shfl_xor_sync(0xffffffffu, s[r][c], o);
+        }
+}
+
 // R Q2_0 down rows, lane t of a 16-lane sub-warp: row_dot_20_sub16's tree (call t; call t + 16 for t < 4 into s16).
 template<int R, int NC>
 __device__ __forceinline__ void ed_d42_rows(const uint8_t* const* wr, const int4* __restrict__ s_u,
@@ -3062,6 +3112,7 @@ __global__ void __launch_bounds__(256, STRATA_EXPDEC_MINB) expdec_down_kernel(co
     if (blockIdx.y >= ng) return;
     constexpr int LANES = TD == 20 ? 8 : 16;
     constexpr int RPP = (256 / LANES) * R;   // rows per pass
+    constexpr int HB = TD == 39 ? 16 : ED_HB;   // q8_1 blocks of a down row: 16 at n_ff 512 (MXFP4), 20 at n_ff 640
     STRATA_SHARED_ALIGN16(int4, s_u, ED_NC * 2 * ED_HB);
     __shared__ float s_ds[ED_NC * ED_HB];
     const int tid = threadIdx.x;
@@ -3074,7 +3125,7 @@ __global__ void __launch_bounds__(256, STRATA_EXPDEC_MINB) expdec_down_kernel(co
         for (int e = e0; e < e1; e += ED_NC) {
             const int n = min(ED_NC, e1 - e);
             if (g > (int) blockIdx.y || e > e0) iq_sync_lds();
-            for (int c = 0; c < n; ++c) ed_stage_entry<ED_HB, TD == 42>(s_u, s_ds, c, hq + (size_t) (e + c) * ED_HB, tid);
+            for (int c = 0; c < n; ++c) ed_stage_entry<HB, TD == 42 || TD == 39>(s_u, s_ds, c, hq + (size_t) (e + c) * HB, tid);
             iq_sync_lds();
             for (int p = 0; p * RPP < rb; ++p) {
                 const int row0 = row_base + p * RPP + sw * R;
@@ -3086,6 +3137,7 @@ __global__ void __launch_bounds__(256, STRATA_EXPDEC_MINB) expdec_down_kernel(co
                     constexpr int NC = decltype(nc)::value;
                     float s[R][NC];
                     if constexpr (TD == 20) ed_d20_rows<R, NC>(wr, (const int2*) s_u, s_ds, t, s);
+                    else if constexpr (TD == 39) ed_d39_rows<R, NC>(wr, s_u, s_ds, t, s);
                     else ed_d42_rows<R, NC>(wr, s_u, s_ds, t, s);
 #pragma unroll
                     for (int c = 0; c < NC; ++c)
@@ -4487,7 +4539,7 @@ bool expdec_gu_ok(const NativeExpertLayout& L) {
     return fmt && L.had_block == 0 && L.tail_off == 0 && L.n_embd == 32 * ED_XB && L.n_ff % 64 == 0 && L.n_ff > 0;
 }
 bool expdec_down_ok(const NativeExpertLayout& L) {
-    return expdec_down_on() && L.had_block == 0 && L.tail_off == 0 && ((L.d_type == 20 && g_expdec_d20) || L.d_type == 42) && L.n_ff == 32 * ED_HB && L.n_embd % 128 == 0 &&
+    return expdec_down_on() && L.had_block == 0 && L.tail_off == 0 && ((L.d_type == 20 && g_expdec_d20) || L.d_type == 42 || L.d_type == 39) && L.n_ff == 32 * (L.d_type == 39 ? 16 : ED_HB) && L.n_embd % 128 == 0 &&
            L.n_embd > 0;
 }
 // rows per block: `knob` rounded up to the rows per pass, or (0) doubled from one pass while ceil(nrow / rb) x
@@ -4597,6 +4649,7 @@ bool expdec_down(const NativeExpertLayout& L, int64_t gy, int64_t cap_groups, cu
     if (!expdec_down_ok(L)) { expdec_note(L, false, false, s, gy, cap_groups); return false; }
     expdec_note(L, false, true, s, gy, cap_groups);
     if (L.d_type == 20) expdec_down_t<20>(gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+    else if (L.d_type == 39) expdec_down_t<39>(gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else expdec_down_t<42>(gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     return true;
 }
