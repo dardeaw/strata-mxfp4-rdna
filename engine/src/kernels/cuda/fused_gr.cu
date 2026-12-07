@@ -5059,12 +5059,38 @@ struct PArgs {
 // leaves the kernel; the outputs are not written completely and bar[48] stays set until the host clears the words.
 __device__ __forceinline__ bool grid_sync(unsigned* bar, unsigned long long ticks) {
 #if defined(__GFX11__) || defined(__GFX12__)
-    // gfx11 and gfx12 have no s_memrealtime (clang: "needs target feature s-memrealtime"), so no barrier clock: this read is not
-    // offered there (fused_gr_persist_init refuses it; an R9700 measured it neutral to 1% slower in #2226), and a launch that gets
-    // here anyway aborts at once instead of waiting for a barrier it cannot time.
-    (void) ticks;
-    if (threadIdx.x == 0) __hip_atomic_store(&bar[48], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-    return false;
+    // gfx11 and gfx12 have no s_memrealtime (clang: "needs target feature s-memrealtime"), so the barrier cannot time itself
+    // by the clock.  EXPERIMENT (gfx12 only, STRATA_HC_PERSIST=1): it gives up after ticks * 4 polls of s_sleep(1) instead.
+    // The same generation barrier as the clock version; the timeout still only turns a hang into a wrong, slow read.
+    __shared__ int s_abort_g;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int ab = 0;
+        const unsigned gen = __hip_atomic_load(&bar[32], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        __threadfence();
+        const unsigned arrived = __hip_atomic_fetch_add(&bar[0], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        if (arrived == NB - 1) {
+            __hip_atomic_store(&bar[0], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_fetch_add(&bar[32], 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        } else {
+            const unsigned long long limit = ticks * 4ULL;
+            unsigned long long spins = 0;
+            while (__hip_atomic_load(&bar[32], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) == gen) {
+                if (__hip_atomic_load(&bar[48], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0u) { ab = 1; break; }
+                if (++spins > limit) {
+                    __hip_atomic_store(&bar[48], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                    ab = 1;
+                    break;
+                }
+                __builtin_amdgcn_s_sleep(1);
+            }
+        }
+        if (__hip_atomic_load(&bar[48], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0u) ab = 1;
+        s_abort_g = ab;
+    }
+    __syncthreads();
+    __threadfence();
+    return s_abort_g == 0;
 #elif defined(__CUDACC__)
     // CUDA: the same generation barrier.  clock64() counts SM clocks (~2 GHz), so the tick constants below are scaled;
     // the timeout turns a card that cannot hold all NB blocks resident into a wrong-but-slow read rather than a hang.
@@ -5372,8 +5398,8 @@ void fused_gr_persist_init() {
         return;
     }
 #if defined(__HIPCC__)
-    if (strata::kernels::gfx_arch_is_gfx12(prop.gcnArchName) || strata::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName)) {
-        std::fprintf(stderr, "strata hc: CUDA%d: STRATA_HC_PERSIST=1 is off here: gfx11 / gfx12 have no s_memrealtime for the barrier "
+    if (strata::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName)) {
+        std::fprintf(stderr, "strata hc: CUDA%d: STRATA_HC_PERSIST=1 is off here: gfx11 has no s_memrealtime for the barrier "
                              "timeout (written and measured for gfx1030; an R9700 saw no gain from it, #2226)\n", dev);
         return;
     }
