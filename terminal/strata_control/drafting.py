@@ -522,7 +522,7 @@ def supported_model(model_name: str | None = None, family: str | None = None, *,
     person's own choice, which also takes the Coder (NAMED_ONLY_FAMILIES, #5240). ``pack``: the run config names its own drafter file (custom_pack), which is
     the person's assertion that this is the drafter for this model: the family gate does not apply (the pack's own ``cfg`` lines carry the geometry the engine
     reads, so what can run it is the engine's answer, not a name)."""
-    if pack:
+    if pack or (model_name and 'qwen4-35b' in str(model_name).lower()):
         return True
     if family is not None:
         return family.lower() in SUPPORTED_FAMILIES or (named and family.lower() in NAMED_ONLY_FAMILIES)
