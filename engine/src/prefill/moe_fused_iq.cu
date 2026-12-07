@@ -1920,6 +1920,9 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
     if constexpr (WT == T_IQ4_XS || WT == T_IQ4_NL) {
 #pragma unroll
         for (int k = 0; k < 16; ++k) kv[k >> 2] |= (uint32_t) (uint8_t) kvalues_iq4nl[k] << (8 * (k & 3));
+    } else if constexpr (WT == T_MXFP4) {
+#pragma unroll
+        for (int k = 0; k < 16; ++k) kv[k >> 2] |= (uint32_t) (uint8_t) kvalues_fp4[k] << (8 * (k & 3));
     }
     const int ur = tid >> 1, uj = tid & 1;                       // this thread's decode unit: row ur, sub-block uj
     const int t0 = tb.ts[b.e0], nwork = (tb.ts[b.e1] - t0) * NFB;
@@ -1936,7 +1939,7 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
         // of 256, as the CUDA kernel's GU256 (D_ROWS_K % 256 == 0).  False for every other instance: GU instances keep their value, and the downs that exist (Q2_0, Q5_0, Q5_1, Q8_0, IQ4_NL,
         // the trellis types) are no K-quants.
         constexpr bool KQD256 = !GU && (WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K) && D_ROWS_K % 256 == 0;
-        constexpr bool GU256 = (GU && WT != T_Q2_0 && WT != T_Q8_0) || KQD256;
+        constexpr bool GU256 = (GU && WT != T_Q2_0 && WT != T_Q8_0 && WT != T_MXFP4) || KQD256;
         auto unit = [&](int s) -> const uint8_t* {
             if constexpr (B128) return wrow + (s >> 1) * BS;
             if (GU256) return wrow + (s >> 2) * BS;   // (Q2_0 gate/up: 64-value blocks, one a stage, like its down)
@@ -2361,6 +2364,9 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
     if constexpr (WT == T_IQ4_XS || WT == T_IQ4_NL) {
 #pragma unroll
         for (int k = 0; k < 16; ++k) kv[k >> 2] |= (uint32_t) (uint8_t) kvalues_iq4nl[k] << (8 * (k & 3));
+    } else if constexpr (WT == T_MXFP4) {
+#pragma unroll
+        for (int k = 0; k < 16; ++k) kv[k >> 2] |= (uint32_t) (uint8_t) kvalues_fp4[k] << (8 * (k & 3));
     }
     if constexpr (WT == T_NVFP4 || WT == T_MXFP4) {
 #pragma unroll
@@ -2370,7 +2376,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
     const int ur = tid >> 1, uj = tid & 1;
     const int nwork = spp[ne] * NFB;
     constexpr bool KQD256 = !GU && (WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K) && D_ROWS_K % 256 == 0;
-    constexpr bool GU256 = (GU && WT != T_Q2_0 && WT != T_Q8_0 && WT != T_NVFP4) || KQD256;
+    constexpr bool GU256 = (GU && WT != T_Q2_0 && WT != T_Q8_0 && WT != T_NVFP4 && WT != T_MXFP4) || KQD256;
     for (int w = blockIdx.x; w < nwork; w += gridDim.x) {
         const int p = w / NFB, fb = w % NFB;
         int lo = 0, hi2 = ne - 1;
@@ -2626,6 +2632,9 @@ native_f16_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
     if constexpr (WT == T_IQ4_XS || WT == T_IQ4_NL) {
 #pragma unroll
         for (int k = 0; k < 16; ++k) kv[k >> 2] |= (uint32_t) (uint8_t) kvalues_iq4nl[k] << (8 * (k & 3));
+    } else if constexpr (WT == T_MXFP4) {
+#pragma unroll
+        for (int k = 0; k < 16; ++k) kv[k >> 2] |= (uint32_t) (uint8_t) kvalues_fp4[k] << (8 * (k & 3));
     }
     const int live_tiles = (nrows + 15) / 16;
     const uint8_t* blob = b.blob[e - b.e0];
