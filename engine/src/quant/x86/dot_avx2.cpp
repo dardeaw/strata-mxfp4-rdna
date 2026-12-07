@@ -424,6 +424,68 @@ void dot_iq3_xxs_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RE
     *s = d2_::tree8(acc);
 }
 
+// MXFP4 x Q8_0 over nt activations at once (the CPU expert rows of a verify group): s[t] = dot(vx, vy[t]).  Each block pair's
+// nibbles are decoded once for up to four activations, and every activation then runs the operations of dot_mxfp4_q8_0 above,
+// in the same order, so its bits are that kernel's bits.  native_expert.cpp checks this on first use (mxfp4_multi_ok) before
+// it takes the path.  Without AVX-2 it is the per-activation kernel.
+void dot_mxfp4_q8_0_multi(int n, int nt, float* const* s, const void* vx, const void* const* vy) {
+    assert(n % QK_MXFP4 == 0);
+    const block_mxfp4* x = (const block_mxfp4*) vx;
+    const int nb = n / QK_MXFP4;
+#if defined __AVX2__
+    const __m128i values128 = _mm_loadu_si128((const __m128i*)kvalues_fp4);
+    const __m128i m4b = _mm_set1_epi8(0x0f);
+    const __m256i mone = _mm256_set1_epi16(1);
+    for (int t0 = 0; t0 < nt; t0 += 4) {
+        const int tc = nt - t0 < 4 ? nt - t0 : 4;
+        const block_q8_0* y[4];
+        __m256 accum1[4], accum2[4];
+        for (int t = 0; t < tc; ++t) {
+            y[t] = (const block_q8_0*) vy[t0 + t];
+            accum1[t] = _mm256_setzero_ps();
+            accum2[t] = _mm256_setzero_ps();
+        }
+        int ib = 0;
+        for (; ib + 1 < nb; ib += 2) {
+            const __m128i q4bits_1 = _mm_loadu_si128((const __m128i*)x[ib + 0].qs);
+            const __m128i q4bits_2 = _mm_loadu_si128((const __m128i*)x[ib + 1].qs);
+            const __m256i q4b_1 = MM256_SET_M128I(_mm_shuffle_epi8(values128, _mm_and_si128(_mm_srli_epi16(q4bits_1, 4), m4b)),
+                                                  _mm_shuffle_epi8(values128, _mm_and_si128(q4bits_1, m4b)));
+            const __m256i q4b_2 = MM256_SET_M128I(_mm_shuffle_epi8(values128, _mm_and_si128(_mm_srli_epi16(q4bits_2, 4), m4b)),
+                                                  _mm_shuffle_epi8(values128, _mm_and_si128(q4bits_2, m4b)));
+            for (int t = 0; t < tc; ++t) {
+                const __m256i q8b_1 = _mm256_loadu_si256((const __m256i*)y[t][ib + 0].qs);
+                const __m256i q8b_2 = _mm256_loadu_si256((const __m256i*)y[t][ib + 1].qs);
+                const __m256i p16_1 = mul_add_epi8(q4b_1, q8b_1);
+                const __m256i p16_2 = mul_add_epi8(q4b_2, q8b_2);
+                const __m256i p_1 = _mm256_madd_epi16(p16_1, mone);
+                const __m256i p_2 = _mm256_madd_epi16(p16_2, mone);
+                const __m256 scale0 = _mm256_set1_ps(h2f(y[t][ib + 0].d) * e8m0_to_fp32_half(x[ib + 0].e));
+                const __m256 scale1 = _mm256_set1_ps(h2f(y[t][ib + 1].d) * e8m0_to_fp32_half(x[ib + 1].e));
+                accum1[t] = _mm256_fmadd_ps(scale0, _mm256_cvtepi32_ps(p_1), accum1[t]);
+                accum2[t] = _mm256_fmadd_ps(scale1, _mm256_cvtepi32_ps(p_2), accum2[t]);
+            }
+        }
+        for (int t = 0; t < tc; ++t) {
+            float sumf = hsum_float_8(_mm256_add_ps(accum1[t], accum2[t]));
+            for (int i = ib; i < nb; ++i) {
+                const float d = h2f(y[t][i].d) * e8m0_to_fp32_half(x[i].e);
+                int sumi1 = 0;
+                int sumi2 = 0;
+                for (int j = 0; j < QK_MXFP4 / 2; ++j) {
+                    sumi1 += y[t][i].qs[j + 0] * kvalues_fp4[x[i].qs[j] & 0xf];
+                    sumi2 += y[t][i].qs[j + QK_MXFP4 / 2] * kvalues_fp4[x[i].qs[j] >> 4];
+                }
+                sumf += d * (sumi1 + sumi2);
+            }
+            *s[t0 + t] = sumf;
+        }
+    }
+#else
+    for (int t = 0; t < nt; ++t) dot_mxfp4_q8_0(n, s[t], vx, vy[t]);
+#endif
+}
+
 }  // namespace avx2
 
 namespace {

@@ -30,6 +30,12 @@
 #include <string>
 #include <vector>
 
+#if defined(STRATA_OWN_CPU_QUANT) && (defined(__x86_64__) || defined(_M_X64))
+namespace strata::quant::avx2 {
+void dot_mxfp4_q8_0_multi(int n, int nt, float* const* s, const void* vx, const void* const* vy);   // dot_avx2.cpp
+}
+#endif
+
 namespace strata::kernels::cpu {
 namespace {
 
@@ -556,6 +562,54 @@ int native_gu_mt_min(int gu_type) {
     return iq3s_one && gu_type == 21 ? 1 : mt_min;
 }
 
+#if defined(STRATA_OWN_CPU_QUANT) && (defined(__x86_64__) || defined(_M_X64))
+// MXFP4 (ggml type 39, GGML_TYPE_MXFP4) rows of a group of tokens take dot_mxfp4_q8_0_multi only where it gives the bits of
+// the per-token dot on this build and CPU: checked once here on random blocks for 2..8 tokens.  Opt-in: STRATA_MXFP4_MULTI=1.
+// Measured on an Intel Core Ultra 7 265K with the Qwen4-35B MXFP4 pack, no decode gain (within run-to-run noise), so it
+// stays off by default.
+constexpr int kMxfp4Gt = 39;
+bool mxfp4_multi_ok() {
+    static const bool ok = [] {
+        const char* e = std::getenv("STRATA_MXFP4_MULTI");
+        if (e == nullptr || e[0] != '1' || e[1] != 0 || !cpu_avx2_ok()) return false;
+        const Tr dot = traits(kMxfp4Gt);
+        const int n = 2048, rows = 6, nb = n / 32;
+        std::vector<uint8_t> w((size_t) rows * nb * 17), a((size_t) 8 * nb * 34);   // block_mxfp4 = {e, qs[16]}, block_q8_0 = {d (f16), qs[32]}
+        uint32_t seed = 12345u;
+        auto rnd = [&seed] { seed = seed * 1664525u + 1013904223u; return seed >> 8; };
+        for (auto& b : w) b = (uint8_t) rnd();
+        for (size_t i = 0; i < (size_t) rows * nb; ++i) w[i * 17] = (uint8_t) (116 + rnd() % 16);   // E8M0 scales, a few octaves
+        const uint16_t dh[4] = {0x3C00, 0x3800, 0x3A66, 0x2E66};   // f16 1.0, 0.5, ~0.8, ~0.1
+        for (auto& b : a) b = (uint8_t) rnd();
+        for (size_t i = 0; i < (size_t) 8 * nb; ++i) {
+            const uint16_t d = dh[rnd() % 4];
+            std::memcpy(&a[i * 34], &d, 2);
+        }
+        for (const int nt : {2, 3, 4, 5, 8}) {
+            for (int r = 0; r < rows; ++r) {
+                const uint8_t* wr = w.data() + (size_t) r * nb * 17;
+                std::vector<const void*> act((size_t) nt);
+                std::vector<float*> gp((size_t) nt);
+                std::vector<float> want((size_t) nt), got((size_t) nt);
+                for (int t = 0; t < nt; ++t) {
+                    act[(size_t) t] = a.data() + (size_t) t * nb * 34;
+                    gp[(size_t) t] = &got[(size_t) t];
+                    dot.dot(n, &want[(size_t) t], wr, act[(size_t) t]);
+                }
+                strata::quant::avx2::dot_mxfp4_q8_0_multi(n, nt, gp.data(), wr, act.data());
+                if (std::memcmp(want.data(), got.data(), sizeof(float) * (size_t) nt) != 0) {
+                    std::fprintf(stderr, "strata ab: MXFP4 multi-token rows differ from the per-token dot; keeping the per-token dot\n");
+                    return false;
+                }
+            }
+        }
+        std::fprintf(stderr, "strata ab: MXFP4 multi-token rows checked: bit-identical to the per-token dot, 2..8 tokens\n");
+        return true;
+    }();
+    return ok;
+}
+#endif
+
 template <NativeArithmetic Arithmetic>
 void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
@@ -731,6 +785,24 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         nvfp4_256_gu_rows(blob, f.gu_row, f.up_off, n, act, nt, ff, r0, r1, sg, su);
         return;
     }
+#if defined(STRATA_OWN_CPU_QUANT) && (defined(__x86_64__) || defined(_M_X64))
+    // MXFP4 rows of a group: one multi-token dot per row (each block pair decoded once for all the tokens); the same bits as the per-token dot below.
+    if (f.gu_type == kMxfp4Gt && nt >= 2 && nt <= 16 && f.tail_off == 0 && mxfp4_multi_ok()) {
+        float gv[16], uv[16];
+        float* gp[16];
+        float* up[16];
+        for (int t = 0; t < nt; ++t) {
+            gp[t] = &gv[t];
+            up[t] = &uv[t];
+        }
+        for (int r = r0; r < r1; ++r) {
+            strata::quant::avx2::dot_mxfp4_q8_0_multi(n, nt, gp, blob + (size_t) r * f.gu_row, act);
+            strata::quant::avx2::dot_mxfp4_q8_0_multi(n, nt, up, blob + f.up_off + (size_t) r * f.gu_row, act);
+            for (int t = 0; t < nt; ++t) ff[t][r] = (gv[t] / (1.f + std::exp(-gv[t]))) * uv[t];
+        }
+        return;
+    }
+#endif
     const Tr dot = traits(f.gu_type);
 #if defined(STRATA_OWN_CPU_QUANT)
     static const int x4_mode = strata::quant::dot_x4_mode(std::getenv("STRATA_DOT_X4"), std::getenv("STRATA_NO_DOT_X4"));   // 0.2.23: on from 2 tokens, off for 1 (dot_x4_policy.hpp; #6552, #7075)
@@ -856,6 +928,19 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         nvfp4_256_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1, sd);
         return;
     }
+#if defined(STRATA_OWN_CPU_QUANT) && (defined(__x86_64__) || defined(_M_X64))
+    // MXFP4 down rows of a group: one multi-token dot per row, as in native_gu_rows_impl.
+    if (f.d_type == kMxfp4Gt && nt >= 2 && nt <= 16 && f.tail_off == 0 && mxfp4_multi_ok()) {
+        float dv[16];
+        float* dp[16];
+        for (int t = 0; t < nt; ++t) dp[t] = &dv[t];
+        for (int r = r0; r < r1; ++r) {
+            strata::quant::avx2::dot_mxfp4_q8_0_multi(n, nt, dp, blob + f.down_off + (size_t) r * f.d_row, hq);
+            for (int t = 0; t < nt; ++t) out[t][r] = dv[t] * sd;
+        }
+        return;
+    }
+#endif
     const Tr dot = traits(f.d_type);
 #if defined(STRATA_OWN_CPU_QUANT)
     static const int x4_mode = strata::quant::dot_x4_mode(std::getenv("STRATA_DOT_X4"), std::getenv("STRATA_NO_DOT_X4"));   // see native_gu_rows_impl
