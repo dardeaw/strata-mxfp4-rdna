@@ -17860,6 +17860,27 @@ int main(int argc, char** argv) {
             // depends on which slots are active, not on the drafts: the captured batch graphs are reused).  More slots than rows: no drafts, the slots
             // take turns as in the plain windows.  A draft row a slot has no room for (its last tokens, the context's end) is not asked for.
             int df2_extra[64] = {};
+            // STRATA_DRAFT_ADAPT_SKIP (opt-in, default off): a slot whose proposals chronically miss sits out its
+            // GPU draft (no spare rows now, host-defer in emit, catch_up replays on retry). Recovery probe every stride windows.
+            bool df2_skip[64] = {};
+            bool win_had_skip = false;
+            static const bool adapt_skip = [] {
+                const char* v = std::getenv("STRATA_DRAFT_ADAPT_SKIP");
+                return v != nullptr && std::atoi(v) != 0;
+            }();
+            static const double skip_acc_bar = [] {
+                const char* v = std::getenv("STRATA_DRAFT_SKIP_ACC");
+                return v != nullptr && v[0] != '\0' ? std::atof(v) : 0.20;
+            }();
+            static const int skip_min_n = [] {
+                const char* v = std::getenv("STRATA_DRAFT_SKIP_MIN_N");
+                return v != nullptr && v[0] != '\0' ? std::atoi(v) : 20;
+            }();
+            static const int skip_stride = [] {
+                const char* v = std::getenv("STRATA_DRAFT_SKIP_STRIDE");
+                return v != nullptr && v[0] != '\0' ? std::max(1, std::atoi(v)) : 8;
+            }();
+            static long skip_win_with_skip = 0, skip_win_total = 0, skip_slots = 0, skip_slot_total = 0;
             if (batch_df2) {
                 int act_ids[64] = {}, nact = 0;
                 for (size_t b = 0; b < bs.size() && nact < (int) (sizeof act_ids / sizeof act_ids[0]); ++b)
@@ -17867,6 +17888,17 @@ int main(int argc, char** argv) {
                 const int spare = std::max(0, win_cap - nact);
                 for (int k = 0; k < nact && nact > 0; ++k) {
                     const BSlot& q = bs[(size_t) act_ids[k]];
+                    if (adapt_skip && act_ids[k] < 64) {
+                        const int64_t tot = q.drafts_acc + q.drafts_off;
+                        if (tot >= skip_min_n && (double) q.drafts_acc / (double) tot < skip_acc_bar &&
+                            (bt_windows % skip_stride) != 0) {
+                            df2_extra[act_ids[k]] = 0;
+                            df2_skip[act_ids[k]] = true;
+                            win_had_skip = true;
+                            ++skip_slots;
+                            continue;
+                        }
+                    }
                     int want = spare / nact + (k < spare % nact ? 1 : 0);
                     want = std::min(want, (int) strata::core::Dflash2Drafter::kDrafts);
                     want = std::min<int>(want, (int) std::max<int64_t>(0, strata::core::slot_cap(q.max_new, q.hold) - q.produced - 1));
@@ -17881,6 +17913,12 @@ int main(int argc, char** argv) {
                     if (act_ids[k] < (int) (sizeof df2_extra / sizeof df2_extra[0])) df2_extra[act_ids[k]] = want;
                 }
 #if defined(STRATA_HAVE_DFLASH2)
+                if (win_had_skip) ++skip_win_with_skip;
+                ++skip_win_total;
+                skip_slot_total += nact;
+                if ((skip_win_total % 200) == 0)
+                    std::fprintf(stderr, "strata batch: draft-skip: %ld/%ld windows, %ld/%ld slots skipped (bar %.2f)\n",
+                                 skip_win_with_skip, skip_win_total, skip_slots, skip_slot_total, skip_acc_bar);
                 // A slot that sat out earlier rounds (no spare rows: its drafter did no work, the committed rows' taps wait on the host) gets its ring brought
                 // up to date and its first drafts now, before the window is built.  If that cannot be done it takes no drafts this round.
                 for (int k = 0; k < nact; ++k) {
@@ -18084,7 +18122,10 @@ int main(int argc, char** argv) {
                     int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                     float pp[strata::core::Dflash2Drafter::kDrafts];
                     d.note_rows(tok + first[t], kp, pos[first[t]]);
-                    if (nrow[t] > 1 || !batch_df2_defer) {
+                    // Adaptive skip (see extra loop): a chronic misser takes the host-defer path even with a spare
+                    // row - zero SM, and catch_up replays its deferred taps on the retry window (fail-safe: falls
+                    // back to un-speculated).
+                    if ((nrow[t] > 1 || !batch_df2_defer) && !(b < 64 && df2_skip[b])) {
                         // this window carried drafts for the slot: its drafter takes the committed rows' taps and drafts again
                         if (d.has_deferred() && !d.catch_up(pos[first[t]], err)) {
                             std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
