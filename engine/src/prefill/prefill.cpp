@@ -1633,6 +1633,10 @@ struct Prefill::Impl {
     int64_t group_cap = 0;
     std::unique_ptr<mmq::Context> mmq_ctx;
     std::vector<int32_t> ids_host, slot_host, src_host, cnt, off;
+    // STRATA_SEED (mechanism four): the prompt's routing histogram (n_layers x n_expert), counted on the host in
+    // the layer-major path's grouping loop (production) - Basalt counts the same entries (routing.cpp:52).
+    std::vector<uint32_t> hist_host;
+    bool hist_count_on = false;
     // set_cpu_pool: a small chunk's CPU experts. The layer's MoE input (T x N, from `mixed`), the rows the pool writes
     // (Dm's tail, in Dm's row order), ones for row_sd (the CPU's rows carry s_down already), all pinned; and the
     // pool's per-token activations and jobs.
@@ -1911,6 +1915,30 @@ void Prefill::release() {
     for (cudaEvent_t e : impl_->cpu_wall)
         if (e) cudaEventDestroy(e);
     for (void* p : impl_->owned) cudaFree(p);
+}
+
+// STRATA_SEED (mechanism four, Basalt port statistics.cpp:17-31 + qfn_slots.cpp:500)
+void Prefill::route_hist_set(bool on) {
+    Impl& m = *impl_;
+    m.hist_count_on = on;
+    if (on && m.g != nullptr) m.hist_host.assign((size_t) m.g->n_layers * (size_t) m.g->n_expert, 0u);
+}
+
+void Prefill::route_hist_reset() {
+    Impl& m = *impl_;
+    if (!m.hist_count_on || m.hist_host.empty()) return;
+    std::fill(m.hist_host.begin(), m.hist_host.end(), 0u);
+}
+
+bool Prefill::route_hist_take(std::vector<uint32_t>& out, int64_t& tokens) {
+    Impl& m = *impl_;
+    if (!m.hist_count_on || m.hist_host.empty() || m.g == nullptr) return false;
+    out = m.hist_host;
+    uint64_t sum = 0;
+    for (uint32_t v : out) sum += v;
+    const int64_t den = (int64_t) m.g->n_layers * std::max<int64_t>(1, m.g->n_expert_used);
+    tokens = den > 0 ? (int64_t) sum / den : 0;
+    return true;
 }
 
 namespace {
@@ -9025,6 +9053,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             if (e < 0 || e >= NEr) { err = "prefill (layer-major): routed id out of range"; return false; }
             ++cnt[(size_t) e];
         }
+        // STRATA_SEED (mechanism four): accumulate this layer's routing into the prompt's histogram. The ids are
+        // already on the host here (the grouping needs them); Basalt counts the same entries (routing.cpp:52).
+        if (m.hist_count_on && !m.hist_host.empty())
+            for (int64_t e = 0; e < NEr; ++e) m.hist_host[(size_t) l * (size_t) m.g->n_expert + e] += (uint32_t) cnt[(size_t) e];
         const int mmq_gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42;
         const int mmq_dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
         const bool fz_l = lb.xa != nullptr && lm_fused_layer(l, m.group_cap > 0);

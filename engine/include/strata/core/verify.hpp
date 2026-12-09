@@ -100,8 +100,12 @@ struct VerifyHits {
 
 class Verifier {
 public:
-    Verifier() = default;
+    Verifier();
     ~Verifier();
+    /// Fix (a): destroy the batch window graphs (captured against the expert cache's residency at the time);
+    /// the next batch window captures them again.  Called for every live verifier after K/V takes cache slots.
+    void forget_batch_graphs();
+    static void forget_batch_graphs_all();
     Verifier(const Verifier&) = delete;
     Verifier& operator=(const Verifier&) = delete;
     void set_remote_expert_opt(RemoteExpertOpt* opt) { remote_opt_ = opt; } // before init/capture
@@ -479,6 +483,8 @@ public:
     /// arena directly, 2 = a copy kernel stages it inside the graph (no API calls on the pool's thread; best when
     /// the CPU is RAM-bound, Q2_0).  Set before the first `run`.
     void set_pcie_mode(int mode) { sink_.pcie_mode = mode; }
+    /// STRATA_BUS_DYN's probe: true when the last recorded staging batch had not finished at query time.
+    bool bus_busy() const;
     /// Called before every window this verifier launches (run, the batch and pipelined launches): the device's
     /// residency table catches up with the host's (the adaptive tier's evictions while its copies are in flight,
     /// STRATA_ADAPT_FETCH's admissions).
@@ -836,6 +842,10 @@ private:
     bool bal_paused_ = false;
     void pcie_balance_window(int64_t steps, int G);
     cudaEvent_t commit_done_ = nullptr;   // recorded after an async commit (set_commit_async); see wait_commit
+    /// STRATA_BUS_DYN: records the last PCIe staging batch (the copy kernel's or the DMA loop's); queried, never
+    /// awaited, at the next window's plan to walk the bus share.  Armed once the first record succeeded.
+    cudaEvent_t bus_probe_ev_ = nullptr;
+    std::atomic<bool> bus_ev_armed_{false};
     bool commit_pending_ = false;
     cudaStream_t copy_ = nullptr;                                 // the copy engine's stream (DMA of missed experts)
     using FlagSet = strata::core::FlagRaise;

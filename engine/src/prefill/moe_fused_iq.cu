@@ -2708,6 +2708,12 @@ native_f16_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
         compute_stage();
         __syncthreads();
     }
+    // MXFP4 scale fix (RDNA3, Ben Lee): commit_stage amplifies the scales 64x to avoid FP16 underflow;
+    // compensate 1/64 on the FP32 accumulator before the epilogue, otherwise gate/up and down outputs are 64x too large.
+    if constexpr (WT == T_MXFP4) {
+#pragma unroll
+        for (int j = 0; j < BN / 16; ++j) acc[j] *= 0.015625f;   // 1/64
+    }
     if constexpr (GU) gu_epilogue<BN>(acc, lds, tid, live_tiles, nrows, row0, fb, out);
     else down_epilogue<BN, D16>(acc, lds, tid, live_tiles, nrows, row0, fb, dm);
 #else

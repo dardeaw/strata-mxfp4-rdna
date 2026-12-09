@@ -729,6 +729,43 @@ int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(strata::co
     }
     return n;
 }
+int64_t qsa_kv_elastic_pool_count() { return (int64_t) g_pools.size(); }
+int64_t qsa_kv_elastic_cells_of(const std::vector<int32_t>& pools) {
+    int64_t cells = std::numeric_limits<int64_t>::max();
+    for (const int32_t i : pools) cells = std::min<int64_t>(cells, pool_slots_mapped(*g_pools[(size_t) i]) * g_pools[(size_t) i]->page_size);
+    return cells;
+}
+int64_t qsa_kv_elastic_need_of(const std::vector<int32_t>& pools, int64_t cells) {
+    const uint64_t G = strata::core::vmm_granularity();
+    int64_t n = 0;
+    for (const int32_t i : pools) {
+        const ElasticPool& p = *g_pools[(size_t) i];
+        const int64_t slots = pool_slots(p, cells);
+        for (size_t a = 0; a < p.off.size(); ++a) {
+            const int64_t c0 = (int64_t) (p.off[a] / G), c1 = c0 + pool_chunks(p, a, slots);
+            for (int64_t c = c0; c < c1; ++c) n += !p.range.mapped(c);
+        }
+    }
+    return n;
+}
+bool qsa_kv_elastic_grow_of(const std::vector<int32_t>& pools, int64_t cells, const std::function<strata::core::VmmChunk()>& take) {
+    for (const int32_t i : pools)
+        if (!pool_grow(*g_pools[(size_t) i], cells, take)) return false;
+    return cudaDeviceSynchronize() == cudaSuccess;
+}
+int64_t qsa_kv_elastic_shrink_pool(int32_t pool, int64_t cells, const std::function<void(strata::core::VmmChunk)>& give) {
+    const uint64_t G = strata::core::vmm_granularity();
+    ElasticPool& p = *g_pools[(size_t) pool];
+    const int64_t slots = pool_slots(p, cells);
+    int64_t n = 0;
+    for (size_t a = 0; a < p.off.size(); ++a) {
+        const int64_t c0 = (int64_t) (p.off[a] / G), c1 = c0 + pool_chunks(p, a, slots);
+        const int64_t end = a + 1 < p.off.size() ? (int64_t) (p.off[a + 1] / G) : p.range.chunks();
+        for (int64_t c = c1; c < end; ++c)
+            if (const strata::core::VmmChunk h = p.range.unmap(c)) { give(h); ++n; }
+    }
+    return n;
+}
 uint64_t qsa_kv_elastic_mapped_bytes() {
     uint64_t n = 0;
     for (const auto& p : g_pools) n += (uint64_t) p->range.mapped_count() * strata::core::vmm_granularity();

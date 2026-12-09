@@ -429,6 +429,42 @@ struct GpuPlanSink {
     bool peer_signals_flag = false;  ///< direct GPU-to-GPU: set when peer GPU directly signals the flag over PCIe
 };
 
+// ---- Dynamic bus share (ported from Basalt's core/tier_policy.hpp): the PCIe lane's share of a layer's misses
+// walks per decode-window regime on busy/idle feedback instead of a fixed pcie_num/256.  STRATA_BUS_DYN=1 opts in;
+// the walk is one kShareStep per window, clamped to [kShareMin, kShareMax], starting at the even split.
+namespace bus_policy {
+constexpr float kShareInit = 0.50f;
+constexpr float kShareMin = 0.15f;
+constexpr float kShareMax = 0.75f;
+constexpr float kShareStep = 0.005f;
+constexpr int kSmallMaxTokens = 2;   // a window of at most this many tokens is the short regime
+constexpr int kRegimes = 2;
+
+/// The regime a window of `n_tokens` decodes in: 0 the short ones, 1 the longer ones; their fetches and CPU work
+/// overlap differently, so each keeps its own share.
+inline int regime(int n_tokens) { return n_tokens <= kSmallMaxTokens ? 0 : 1; }
+
+/// Of `pinned + file` misses, `share` of them (rounded down) go to the bus, keeping at least one probe fetch
+/// whenever `pinned > 0` and there are >= 2 misses, so a small window still observes the staging event and can
+/// recover from the floor; the CPU keeps every file-backed miss and the bus never takes more than `pinned`.
+inline int adaptive_bus_count(int pinned, int file, float share) {
+    const float s = std::clamp(share, kShareMin, kShareMax);
+    const int m = pinned + file;
+    int want_bus = (int) ((float) m * s);
+    if (want_bus == 0 && pinned > 0 && m >= 2) want_bus = 1;
+    const int cpu = std::max(file, m - want_bus);
+    const int n = m - cpu;
+    return n < 0 ? 0 : n > pinned ? pinned : n;
+}
+
+/// One window's observation (the staging still running when the next window plans): shrink when busy, grow when
+/// idle, always inside [kShareMin, kShareMax].
+inline float update_bus_share(float share, bool bus_busy) {
+    const float next = share + (bus_busy ? -kShareStep : kShareStep);
+    return next < kShareMin ? kShareMin : next > kShareMax ? kShareMax : next;
+}
+}  // namespace bus_policy
+
 /// Verifier::set_pcie_balance: a verify window's costs, fitted to each layer's measured times (ms, least squares with
 /// forgetting): the CPU pool's time with n_c CPU and n_p PCIe experts, a + c n_c + d n_p (none: p0) - d is the PCIe
 /// copies' DRAM reads slowing the pool, as the pool and the link read the same RAM - and the GPU's, g0 + g n_p.  A
@@ -642,6 +678,12 @@ struct ExpertDispatch {
     /// each layer's distinct missed experts (the last ones in routing order) are read by the GPU over PCIe.
     GpuPlanSink* plan = nullptr;
     int pcie_num = 0;
+    /// STRATA_BUS_DYN (Basalt port): the per-regime share walk replaces the fixed share above; `bus_busy_probe`
+    /// reads the previous window's staging event through the plan sink's ctx (non-blocking, never awaited).
+    bool bus_dyn = false;
+    double bus_gbps = 0;               ///< the probed link speed, for STRATA_BUS_DYN's timing share (fallback 25.0)
+    int (*bus_busy_probe)(void* ctx) = nullptr;
+    float bus_share[bus_policy::kRegimes] = {bus_policy::kShareInit, bus_policy::kShareInit};
     PcieModel pcie_model;          ///< Verifier::set_pcie_balance: the PCIe count from measured costs
     int64_t pcie_experts = 0;      ///< distinct experts the GPU read over PCIe in verify windows
     /// #588: routed (token, expert) entries the GPU computed from outside its cache in verify windows: read over PCIe
@@ -849,8 +891,10 @@ public:
     /// Buffer `q`.  `layer` >= 0: the buffer an exchange of that layer's experts stages into (STRATA_EXCHANGE_ROTATE with
     /// several block sizes keeps one per size); without it, one that holds any layer's block.
     uint8_t* exchange_buffer(int64_t q, int64_t layer = -1) const;
-    /// Requires `has_resident(layer, in)`, `!has_resident(layer, out)` and `exchange_buffer(q)` holding out's blob.
-    bool stage_exchange(int64_t layer, int64_t in, int64_t out, int64_t q);
+    /// Requires `has_resident(layer, in)`, `!has_resident(layer_out, out)` and `exchange_buffer(q)` holding out's blob.
+    /// STRATA_RANK_ACROSS: a cross-layer swap's victim lives in another layer - `layer_out` (default -1: the same
+    /// layer) names it; `in` stays at `layer`.
+    bool stage_exchange(int64_t layer, int64_t in, int64_t out, int64_t q, int64_t layer_out = -1);
     /// --pipeline-windows: size the exchange table now, so a `stage_exchange` on the adaptive tier's thread never
     /// reallocates it under a concurrent `blob` (the pool reads it while windows are in flight).
     void prepare_overrides() { if (override_.empty()) override_.assign((size_t) blobs_, nullptr); }

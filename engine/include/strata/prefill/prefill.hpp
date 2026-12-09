@@ -268,6 +268,14 @@ public:
     /// 149-prefetch (STRATA_RAM_ADAPT2): a layer's routed expert ids (T x k, -1 = none) after the prompt path downloaded them
     /// for its grouping on the host; a policy may count them. Not called on the paths that keep the ids on the GPU.
     std::function<void(int64_t layer, const int32_t* ids, int64_t n)> on_routes;
+    /// STRATA_SEED (mechanism four, Basalt port): the prompt's routing counted into a host histogram. On the
+    /// layer-major path (production) the routed ids are already on the host for the grouping, so the count rides
+    /// that loop (Basalt counts the same entries, routing.cpp:52). route_hist_set enables the counting;
+    /// route_hist_reset zeroes it (call before a prompt's first chunk); route_hist_take copies it out and reports
+    /// the prompt's token count (entries / (K x layers)).
+    void route_hist_set(bool on);
+    void route_hist_reset();
+    bool route_hist_take(std::vector<uint32_t>& out, int64_t& tokens);
     int64_t stopped_at() const { return stopped_at_; }
     /// KVA: the end of the positions the last run approximated (they are a prefix: chunks from the run's first position
     /// on), i.e. the first position whose final rows are real; 0 when that run approximated nothing.  Raised chunk by
