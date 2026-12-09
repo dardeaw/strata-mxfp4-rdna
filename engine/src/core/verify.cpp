@@ -4,6 +4,7 @@
 #if (!defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)) || (defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && defined(_WIN32))
 #define STRATA_VERIFY_HGL 1
 #endif
+#include <set>
 #include "strata/core/batch_rows.hpp"
 #include "strata/core/per_device_flag.hpp"
 #include "strata/core/sm75_series.hpp"
@@ -787,7 +788,30 @@ void Verifier::diag(std::FILE* f) const {
 }
 
 
+namespace {
+std::set<Verifier*>& verifier_registry() {
+    static std::set<Verifier*> s;
+    return s;
+}
+}  // namespace
+
+Verifier::Verifier() { verifier_registry().insert(this); }
+
+void Verifier::forget_batch_graphs() {
+    for (auto& kv : exec_bm_)
+        if (kv.second) cudaGraphExecDestroy(kv.second);
+    exec_bm_.clear();
+    for (auto& kv : commit_bm_)
+        if (kv.second) cudaGraphExecDestroy(kv.second);
+    commit_bm_.clear();
+}
+
+void Verifier::forget_batch_graphs_all() {
+    for (Verifier* v : verifier_registry()) v->forget_batch_graphs();
+}
+
 Verifier::~Verifier() {
+    verifier_registry().erase(this);
 #if defined(STRATA_GPU_METAL)
     strata::metal_engine::window_destroy(metal_);
     metal_ = nullptr;
@@ -856,6 +880,7 @@ Verifier::~Verifier() {
     for (cudaEvent_t e : {mfork_, mjoin_, pfork_, pjoin_})
         if (e) cudaEventDestroy(e);
     if (commit_done_) cudaEventDestroy(commit_done_);
+    if (bus_probe_ev_) cudaEventDestroy(bus_probe_ev_);
     if (ev_done_) cudaEventDestroy(ev_done_);
     if (ev_commit_) cudaEventDestroy(ev_commit_);
     if (prof_pin_) cudaFreeHost(prof_pin_);
@@ -1465,7 +1490,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
     if (cudaEventCreateWithFlags(&commit_done_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming) != cudaSuccess) {
+        cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&bus_probe_ev_, cudaEventDisableTiming) != cudaSuccess) {
         err = "verify: event create failed";
         return false;
     }
@@ -3361,6 +3387,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
                 const unsigned long long* p_dst2 = (const unsigned long long*) (pl + dst2_off_);   // STRATA_ADAPT_FETCH
                 fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs, p_dst2);
+                if (cudaEventRecord(bus_probe_ev_, cs) == cudaSuccess)   // STRATA_BUS_DYN's probe: the staging's end
+                    bus_ev_armed_.store(true, std::memory_order_relaxed);
                 rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs, p_dst2);
             }
             stamp(l, 21, grp);
@@ -5109,6 +5137,10 @@ void Verifier::raise_flag_b_ordered(uint32_t want) {
 // Plan v0.3 P6: the PCIe share by DMA.  The copy engine moves the blobs while the CPU computes its own share and the
 // GPU its VRAM experts; a host function raises flag B when they have landed (the graph waits for it before the PCIe
 // groups).  Staging is split between the two token groups of a split window.
+bool Verifier::bus_busy() const {
+    return bus_ev_armed_.load(std::memory_order_relaxed) && cudaEventQuery(bus_probe_ev_) == cudaErrorNotReady;
+}
+
 void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t bytes) {
     Verifier* v = (Verifier*) ctx;
     const uint32_t want = v->cur_layer_ + 1;
@@ -5131,6 +5163,8 @@ void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t byt
             std::abort();
         }
     }
+    if (cudaEventRecord(v->bus_probe_ev_, v->copy_) == cudaSuccess)   // STRATA_BUS_DYN's probe: the DMA loop's end
+        v->bus_ev_armed_.store(true, std::memory_order_relaxed);
     v->raise_flag_b_ordered(want);   // copy_used_ is set: the host function runs after this group's uploads
 }
 
@@ -6301,10 +6335,35 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!batch_self_commits(last_rows_, S)) {   // (else the window has kept its rows)
+        // STRATA_COMMIT_ASYNC_BATCH (default on with set_commit_async, single stage): overlap this commit with the
+        // emit phase (MTP draft on slot streams) and the next window's host work instead of blocking the host here.
+        // Safety, same architecture as set_commit_async: (1) the next window's run is on cs_ (stream-ordered behind
+        // this commit); (2) the MTP drafter reads this window's final_R, not committed state (ordered by tap events);
+        // (3) the host param rewrite (m_commitb_) happens after this window's token sampling D2H (a full cs_ sync),
+        // so the previous commit graph has executed before its params are overwritten; (4) the same-stream wait below
+        // orders device buffers for exotic call orders without ever blocking the host; (5) errors surface at
+        // wait_commit (next-request start + request end). Multi-stage keeps the old host sync.
+        static const bool batch_async = [] {
+            const char* v = std::getenv("STRATA_COMMIT_ASYNC_BATCH");
+            return (v == nullptr || std::atoi(v) != 0);
+        }();
+        if (commit_pending_) {
+            // A previous async commit may still be in flight: order this window's commit behind it on cs_.
+            // Same-stream wait = GPU-side ordering only, the host never blocks; no-op when already complete.
+            (void) cudaStreamWaitEvent(cs_, commit_done_, 0);
+        }
         const cudaError_t le = cudaGraphLaunch(commit_bm_[bkey(last_rows_, S, row_base_)], cs_);
         if (le != cudaSuccess) { err = std::string("verify: batch commit launch: ") + cudaGetErrorString(le); return false; }
-        const cudaError_t se = cudaStreamSynchronize(cs_);
-        if (se != cudaSuccess) { err = std::string("verify: batch commit: ") + cudaGetErrorString(se); return false; }
+        if (!g_commit_async || !batch_async || next_ != nullptr) {
+            const cudaError_t se = cudaStreamSynchronize(cs_);
+            if (se != cudaSuccess) { err = std::string("verify: batch commit: ") + cudaGetErrorString(se); return false; }
+            commit_pending_ = false;
+        } else {
+            const cudaError_t re = cudaEventRecord(commit_done_, cs_);
+            if (re != cudaSuccess) { err = std::string("verify: batch commit event: ") + cudaGetErrorString(re); return false; }
+            (void) cudaStreamQuery(cs_);
+            commit_pending_ = true;
+        }
     }
     if (ple_stage())
         for (int t = 0; t < S;) {

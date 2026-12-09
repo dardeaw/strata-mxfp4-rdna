@@ -3,7 +3,7 @@
 Supported on CUDA and HIP. On RDNA4 HIP (`gfx1200`/`gfx1201`), EXPDEC is enabled by default for gate/up and the `Q2_0`
 down projection (`STRATA_EXPDEC=0` turns EXPDEC off and `STRATA_EXPDEC_DOWN=0` keeps the default down kernel). On CUDA
 and other HIP targets it is opt-in via `STRATA_EXPDEC=1` (unset or `0` launches the default kernels). The output is
-bitwise the default kernels' (see "Bit for bit" below; `expdec_bench` checks it).
+bitwise the default kernels' for every format except MXFP4 gate/up (see "Bit for bit" below; `expdec_bench` checks it).
 
 ## What it changes
 
@@ -55,6 +55,13 @@ read from shared memory instead of global). The group's entries are independent 
 per pass does not matter; R rows per lane and `rb` rows per block only change which lane computes what. The FMA
 contraction of `s += d * sumi` is the same compiler decision on the same expression in both kernels. The bench
 confirms it: `identical` on every cell (10 format pairs x T 1-4 x 2 window shapes x every variant x 2 cards).
+
+**Exception: MXFP4 gate/up (type 39) is not bit-identical.** Its EXPDEC kernel sums each row over 16 lanes (4 blocks per
+lane, then the 8-4-2-1 butterfly), while the default sums over 32 lanes. The gate and up values therefore differ by about
+1e-7 relative at every T (measured: 10 of 10 entries at T=1, 30 of 30 at T=3 on the real shape). The down output only
+shows it when a q8_1 rounding of the SwiGLU result flips, which is rare; the one case seen (T=3, one entry) changed one
+down row. This was accepted as a float-order difference, not a bug. Output quality under this path has not been
+measured against the default. To make it bit-exact, the MXFP4 kernel would need the default's 32-lane order.
 
 ## Micro-bench: `expdec_bench`
 

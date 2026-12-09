@@ -48,11 +48,17 @@ namespace K = strata::kernels;
 
 namespace {
 
-constexpr int kEmbd = 2560, kFf = 640, kTop = 10, kMaxT = 4;
+int kEmbd = 2560, kFf = 640;   // set per pair (set_shape): MXFP4 (39/39) is 2048 x 512
+constexpr int kTop = 10, kMaxT = 4;
 constexpr int kMaxEntries = kMaxT * kTop;
 
 struct Pair { int gu, d; };
-const Pair kModelPairs[] = { {16, 20}, {17, 20}, {18, 20}, {21, 20}, {22, 20}, {16, 42}, {17, 42}, {18, 42}, {21, 42}, {22, 42} };
+const Pair kModelPairs[] = { {16, 20}, {17, 20}, {18, 20}, {21, 20}, {22, 20}, {16, 42}, {17, 42}, {18, 42}, {21, 42}, {22, 42}, {39, 39} };
+// the model's geometry per pair: the IQ quants at n_embd 2560 / n_ff 640, MXFP4 (Qwen4-35B-A3B) at 2048 / 512
+void set_shape(const Pair& p) {
+    if (p.gu == 39 && p.d == 39) { kEmbd = 2048; kFf = 512; }
+    else { kEmbd = 2560; kFf = 640; }
+}
 
 const char* type_name(int t) {
     switch (t) {
@@ -60,7 +66,7 @@ const char* type_name(int t) {
         case 22: return "IQ2_S"; case 20: return "IQ4_NL"; case 42: return "Q2_0"; default: return "?";
     }
 }
-int qk_of(int t) { return t == 20 ? 32 : t == 42 ? 64 : 256; }
+int qk_of(int t) { return t == 20 || t == 39 ? 32 : t == 42 ? 64 : 256; }
 
 struct Choice {
     std::string name;
@@ -140,15 +146,15 @@ void fill_blob(uint8_t* b, const K::NativeExpertLayout& L, std::mt19937& rng) {
     }
     const size_t gu_block = K::iq_row_bytes(L.gu_type, qk_of(L.gu_type)), d_block = K::iq_row_bytes(L.d_type, qk_of(L.d_type));
     const size_t gu_blocks = (size_t) 2 * (size_t) L.n_ff * (size_t) (L.n_embd / qk_of(L.gu_type));
-    for (size_t k = 0; k < gu_blocks; ++k) {
+    // MXFP4 blocks carry an E8M0 scale byte first (116..131: 2^-11 .. 2^4), the others an f16 scale
+    auto put_scale = [&rng](uint8_t* p, int type) {
+        if (type == 39) { *p = (uint8_t) (116 + rng() % 16); return; }
         const uint16_t h = sane_half(rng);
-        std::memcpy(b + k * gu_block, &h, 2);
-    }
+        std::memcpy(p, &h, 2);
+    };
+    for (size_t k = 0; k < gu_blocks; ++k) put_scale(b + k * gu_block, L.gu_type);
     const size_t d_blocks = (size_t) L.n_embd * (size_t) (L.n_ff / qk_of(L.d_type));
-    for (size_t k = 0; k < d_blocks; ++k) {
-        const uint16_t h = sane_half(rng);
-        std::memcpy(b + L.down_off + k * d_block, &h, 2);
-    }
+    for (size_t k = 0; k < d_blocks; ++k) put_scale(b + L.down_off + k * d_block, L.d_type);
 }
 
 struct Window {
@@ -320,7 +326,10 @@ bool run_device(int dev, const K::NativeExpertExpdecParams& dev_params, int reps
                     ref = res;
                     long long nonfinite = 0;
                     for (float f : ref) nonfinite += std::isfinite(f) ? 0 : 1;
-                    if (nonfinite) std::printf("# T=%d: %s output has %lld non-finite values\n", T, c.name.c_str(), nonfinite);
+                    if (nonfinite) {
+                        std::printf("# T=%d: %s output has %lld non-finite values\n", T, c.name.c_str(), nonfinite);
+                        for (size_t q = 0; q < ref.size() && q < 2048; q += 300) std::printf("#   out[%zu] = %g\n", q, (double) ref[q]);
+                    }
                 } else {
                     same = std::memcmp(ref.data(), res.data(), ref.size() * sizeof(float)) == 0;
                 }
@@ -430,6 +439,7 @@ int main(int argc, char** argv) {
     }
     const K::NativeExpertExpdecParams banner_params = dev_params[(size_t) (only >= 0 ? only : 0)];
     for (const Pair& p : pairs) {
+        set_shape(p);
         if (!K::native_expert_supported(p.gu, p.d, kEmbd, kFf)) {
             std::printf("expdec_bench: native_expert_supported(%d, %d, %d, %d) is false\n", p.gu, p.d, kEmbd, kFf);
             return 1;
@@ -461,6 +471,7 @@ int main(int argc, char** argv) {
     bool ok = true;
     for (const Pair& p : pairs) {
         if (!ok) break;
+        set_shape(p);
         const K::NativeExpertLayout L = K::native_expert_layout(p.gu, p.d, kEmbd, kFf);
         const size_t stride = (L.bytes + 255) / 256 * 256;
         const size_t P = std::max<size_t>((size_t) (96u << 20) / stride + 1, (size_t) 2 * (size_t) kMaxEntries);

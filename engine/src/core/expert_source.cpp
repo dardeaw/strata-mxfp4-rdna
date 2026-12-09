@@ -4932,17 +4932,19 @@ uint8_t* FileExpertSource::exchange_buffer(int64_t q, int64_t layer) const {
     return xstage_ + (size_t) q * (size_t) xstage_blob_;
 }
 
-bool FileExpertSource::stage_exchange(int64_t layer, int64_t in, int64_t out, int64_t q) {
-    if (out < 0 || out >= n_expert_ || !has_resident(layer, in) || has_resident(layer, out) ||
-        exchange_buffer(q, layer) == nullptr) return false;
+bool FileExpertSource::stage_exchange(int64_t layer, int64_t in, int64_t out, int64_t q, int64_t layer_out) {
+    // STRATA_RANK_ACROSS: a cross-layer swap's victim lives in another layer - layer_out (-1: the same one) names it.
+    if (layer_out < 0) layer_out = layer;
+    if (out < 0 || out >= n_expert_ || !has_resident(layer, in) || has_resident(layer_out, out) ||
+        exchange_buffer(q, layer_out) == nullptr) return false;
     const size_t i_in = (size_t) layer * (size_t) n_expert_ + (size_t) in;
-    const size_t i_out = (size_t) layer * (size_t) n_expert_ + (size_t) out;
+    const size_t i_out = (size_t) layer_out * (size_t) n_expert_ + (size_t) out;
     if (override_.empty()) override_.assign((size_t) blobs_, nullptr);
     if (override_[i_out] != nullptr) return false;
     for (const Exchange& x : staged_)
         if (x.in == i_in || x.q == q) return false;
-    override_[i_out] = exchange_buffer(q, layer);
-    staged_.push_back({i_in, i_out, q, layer_blob_bytes_[(size_t) layer]});
+    override_[i_out] = exchange_buffer(q, layer_out);
+    staged_.push_back({i_in, i_out, q, layer_blob_bytes_[(size_t) layer_out]});
     return true;
 }
 
@@ -5613,15 +5615,40 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             std::fputc(10, route_dump);
         }
         // STRATA_PCIE_BALANCE (opt-in, #1548): the count comes from the measured CPU and GPU costs instead of the share
-        const bool pcie_ok = (d.pcie_num > 0 || d.pcie_model.on) && d.src->pcie_layer(d.layers);
-        int m = pcie_ok ? d.pcie_model.pick(nmiss, (nmiss * d.pcie_num) >> 8) : 0;
+        // STRATA_BUS_DYN (opt-in, Basalt port): the share walks per regime on busy/idle feedback (bus_policy's
+        // update_bus_share / adaptive_bus_count); it replaces both the fixed share and the cost fit.
+        static const bool bus_dyn = [] { const char* v = std::getenv("STRATA_BUS_DYN"); return v && std::atoi(v) != 0; }();
+        const bool pcie_ok = (bus_dyn || d.pcie_num > 0 || d.pcie_model.on) && d.src->pcie_layer(d.layers);
+        GpuPlanSink& P = *d.plan;   // hoisted above the m line: the walk reads the sink's Verifier ctx
+        int m = 0;
+        if (pcie_ok && bus_dyn && nmiss > 0) {
+            // Basalt batch's timing share (expert_dispatch.cpp:180): the split where the CPU's and the bus's
+            // per-expert costs balance.  cpu_us is the measured pool cost per expert on this machine (25-39 us,
+            // HANDOFF 2026-12-08); bus_us comes from the probed link.  The row-aware picks below decide which
+            // experts take the share; the bus never takes more than the pinned misses.
+            int npin = 0;
+            for (int q = 0; q < nd; ++q) {
+                if (skip_d[q]) continue;
+                const int32_t e = ids[distinct[q]];
+                if (e < 0 || e >= d.n_expert) continue;
+                if (d.host_res[(size_t) d.layers * d.n_expert + e] >= 0) continue;
+                if (d.peer != nullptr && d.peer->has(d.layers, e)) continue;
+                if (helper_holds(e)) continue;
+                if (d.src->pinned(d.layers, e)) ++npin;
+            }
+            const double bus_us = (double) lay.blob_bytes(d.layers) / ((d.bus_gbps > 0 ? d.bus_gbps : 25.0) * 1e3);
+            constexpr double cpu_us = 35.0;
+            const int want = (int)((double) nmiss * (cpu_us / (cpu_us + bus_us)) + 0.5);
+            m = std::min(want, npin);
+        } else if (pcie_ok) {
+            m = d.pcie_model.pick(nmiss, (nmiss * d.pcie_num) >> 8);
+        }
         // STRATA_PCIE_MIN1 (opt-in): the share rounds to 0 for 1-2 misses per layer, so the PCIe lane idles on the typical
         // decode step; with >= 2 misses give it at least one (the last in routing order).  It only flies if its blob is
         // pinned (the fetch below checks), else it stays a CPU miss exactly as before.  Read once.
         static const bool pcie_min1 = [] { const char* v = std::getenv("STRATA_PCIE_MIN1"); return v && std::atoi(v) != 0; }();
         if (pcie_min1 && pcie_ok && m < 1 && nmiss >= 2) m = 1;
         int miss_rank = 0, groups = 0, entries = 0, fetches = 0;
-        GpuPlanSink& P = *d.plan;
         const uint8_t* dma_src[64];
         int64_t pcie_i0[64];
         // STRATA_ADAPT_FETCH: the share is the layer's most-routed misses, and the ones the tier would swap in are copied
@@ -5641,6 +5668,26 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
             std::stable_sort(mq, mq + nm, [&](int a, int b) { return use[ids[distinct[a]]] > use[ids[distinct[b]]]; });
             for (int j = 0; j < m && j < nm; ++j) pick[mq[j]] = true;
+        }
+        bool bus_pick[kMaxWindowEntries] = {};   // STRATA_BUS_DYN's row-aware picks (replace the last-m rule)
+        if (!fetch_on && bus_dyn && m > 0) {
+            // Basalt's bus_by_rows, per expert: the misses with the most rows in this window's routing go over the
+            // bus first (the fat groups amortise its latency), the thin ones stay with the pool; ties keep routing order
+            int rq[kMaxWindowEntries] = {}, cand[kMaxWindowEntries], ncand = 0;
+            for (int64_t i = 0; i < n; ++i) {
+                int q = 0;
+                while (q < nd && distinct[q] != first_of[i]) ++q;
+                if (q < nd && !skip_d[q]) ++rq[q];
+            }
+            for (int q = 0; q < nd; ++q) {
+                const int32_t e = ids[distinct[q]];
+                if (!skip_d[q] && e >= 0 && e < d.n_expert && rq[q] > 0 &&
+                    d.host_res[(size_t) d.layers * d.n_expert + e] < 0 &&
+                    !(d.peer != nullptr && d.peer->has(d.layers, e)) && !helper_holds(e))
+                    cand[ncand++] = q;
+            }
+            std::stable_sort(cand, cand + ncand, [&](int a, int b) { return rq[a] > rq[b]; });
+            for (int j = 0; j < m && j < ncand; ++j) bus_pick[cand[j]] = true;
         }
         for (int q = 0; q < nd; ++q) {
             const int64_t i0 = distinct[q];
@@ -5666,7 +5713,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     kd = 0;                        // Foresight: a landed swap-space slot holds it - a GPU group like a hit
                 } else {
                     if (d.fs != nullptr) d.fs->note_miss(d.src, d.layers, e);
-                    if ((fetch_on ? pick[q] : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64) {
+                    if ((fetch_on ? pick[q] : bus_dyn ? bus_pick[q] : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64) {
                         const uint8_t* src = d.src->pinned(d.layers, e) ? d.src->blob(d.layers, e) : nullptr;
                         if (src != nullptr) {
                             kd = 1;

@@ -721,22 +721,23 @@ template <class Swap, class Locate>
 bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector<int32_t>& host_res,
                           int64_t n_expert, std::vector<Swap>& swaps, Locate locate) {
     if (!src.complement_ready() || swaps.empty()) return true;
-    struct Staged { int32_t layer, in, out; int64_t q; };
+    struct Staged { int32_t layer, in, out, lout; int64_t q; };
     std::vector<Staged> staged;
     std::vector<SwapHome> used;
     std::vector<Swap> kept;
     kept.reserve(swaps.size());
     for (const Swap& s : swaps) {
-        if (!src.has_resident(s.layer, s.in) || src.has_resident(s.layer, s.out)) { kept.push_back(s); continue; }
+        // STRATA_RANK_ACROSS: a cross-layer swap's victim lives in lout - its slot and RAM place are checked there.
+        if (!src.has_resident(s.layer, s.in) || src.has_resident(s.lout, s.out)) { kept.push_back(s); continue; }
         const int64_t q = (int64_t) staged.size();
         if (q >= src.exchange_capacity()) continue;
-        const int32_t slot = host_res[(size_t) s.layer * (size_t) n_expert + (size_t) s.out];
+        const int32_t slot = host_res[(size_t) s.lout * (size_t) n_expert + (size_t) s.out];
         if (slot < 0) continue;
         const SwapHome home = locate(s.layer);
         const strata::core::OnDevice on(home.dev);
         nib::guard_raw(s.layer, "the adaptive tier's copy back (resident_stage_swaps)");
-        if (const cudaError_t e = cudaMemcpyAsync(src.exchange_buffer(q, s.layer), home.cache->device_slot(slot),
-                            (size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer), cudaMemcpyDeviceToHost,
+        if (const cudaError_t e = cudaMemcpyAsync(src.exchange_buffer(q, s.lout), home.cache->device_slot(slot),
+                            (size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.lout), cudaMemcpyDeviceToHost,
                             home.stream); e != cudaSuccess) {
             std::fprintf(stderr, "strata: copy back of layer %d slot %d (device %d) failed: %s\n", (int) s.layer,
                          (int) slot, home.dev, cudaGetErrorString(e));
@@ -745,7 +746,7 @@ bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector
         bool seen = false;
         for (const SwapHome& u : used) seen = seen || u.stream == home.stream;
         if (!seen) used.push_back(home);
-        staged.push_back({s.layer, s.in, s.out, q});
+        staged.push_back({s.layer, s.in, s.out, s.lout, q});
         kept.push_back(s);
     }
     if (!staged.empty()) {
@@ -757,7 +758,7 @@ bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector
             }
         }
         for (const Staged& x : staged)
-            if (!src.stage_exchange(x.layer, x.in, x.out, x.q)) {
+            if (!src.stage_exchange(x.layer, x.in, x.out, x.q, x.lout)) {
                 std::fprintf(stderr, "strata: stage_exchange refused layer %d in %d out %d\n", (int) x.layer,
                              (int) x.in, (int) x.out);
                 return false;
@@ -7082,6 +7083,15 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: profile %s: %zu ranked pairs, built for %lld slots\n",
                      o.expert_profile.c_str(), profile.size(), (long long) pslots);
     }
+    // STRATA_RANK_ACROSS: the profile's rank per (layer, expert), SwapRanker's tie-break key (Basalt
+    // tiers.cpp:585-589).  Unranked entries default to the profile's length - colder than any ranked one.
+    std::vector<int32_t> prof_rank((size_t) g.n_layers * (size_t) g.n_expert, (int32_t) profile.size());
+    for (size_t i = 0; i < profile.size(); ++i) {
+        const int64_t pl = profile[i].first, pe = profile[i].second;
+        if (pl >= 0 && pl < g.n_layers && pe >= 0 && pe < g.n_expert &&
+            prof_rank[(size_t) (pl * g.n_expert + pe)] == (int32_t) profile.size())
+            prof_rank[(size_t) (pl * g.n_expert + pe)] = (int32_t) i;
+    }
     // #477: the whole ranking as loaded, the prior of --expert-profile-save's order (a layer split keeps only
     // CUDA0's pairs in `profile` below).  Empty without --expert-profile-save.
     std::vector<std::pair<int32_t, int32_t>> profile_loaded;
@@ -10125,6 +10135,67 @@ int main(int argc, char** argv) {
                      (long long) xcache.slots(), xcache.gib());
         mem_mark("opening the expert cache");
         xcache.set_per_layer_admission(o.expert_cache_per_layer);
+        // STRATA_BALANCED_FILL (opt-in): reorder the profile to give each layer a baseline of resident experts,
+        // then distribute the remaining slots by heat.  This ensures every layer has victims for dynamic adapt,
+        // instead of filling layers 0-20 completely and leaving layers 21-39 with zero slots.
+        static const bool balanced_fill = [] {
+            const char* v = std::getenv("STRATA_BALANCED_FILL");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        if (balanced_fill && !profile.empty()) {
+            const int64_t total_slots = xcache.slots();   // 5265 in production
+            // STRATA_BALANCED_BASELINE: per-layer guaranteed resident slots (default 64). Tunable to reduce
+            // early cross-layer movement: higher baseline keeps more heat-local experts pinned per layer.
+            static const int64_t baseline_per_layer = [] {
+                const char* b = std::getenv("STRATA_BALANCED_BASELINE");
+                const long v = b != nullptr ? std::atol(b) : 64L;
+                return v > 0 ? (int64_t) v : (int64_t) 64;
+            }();
+            const int64_t baseline_total = baseline_per_layer * g.n_layers;
+
+            if (total_slots >= baseline_total) {
+                std::vector<std::pair<int32_t, int32_t>> baseline, heat_ranked;
+
+                // Phase 1: give each layer its first `baseline_per_layer` experts (by profile order within the layer)
+                std::vector<std::vector<std::pair<int32_t, int32_t>>> per_layer((size_t) g.n_layers);
+                for (const auto& pr : profile) {
+                    if (pr.first >= 0 && pr.first < g.n_layers) {
+                        per_layer[(size_t) pr.first].push_back(pr);
+                    }
+                }
+                for (int64_t l = 0; l < g.n_layers; ++l) {
+                    const size_t take = std::min((size_t) baseline_per_layer, per_layer[(size_t) l].size());
+                    baseline.insert(baseline.end(), per_layer[(size_t) l].begin(),
+                                    per_layer[(size_t) l].begin() + (long) take);
+                }
+
+                // Phase 2: distribute remaining slots by heat (profile order, skipping those already in baseline)
+                std::set<std::pair<int32_t, int32_t>> baseline_set(baseline.begin(), baseline.end());
+                const int64_t remaining = total_slots - baseline_total;   // 5265 - 2560 = 2705
+                for (const auto& pr : profile) {
+                    if ((int64_t) heat_ranked.size() >= remaining) break;
+                    if (baseline_set.find(pr) == baseline_set.end()) {
+                        heat_ranked.push_back(pr);
+                    }
+                }
+
+                // Final order: baseline first (so they're filled), then heat-ranked
+                std::vector<std::pair<int32_t, int32_t>> new_profile;
+                new_profile.reserve(baseline.size() + heat_ranked.size());
+                new_profile.insert(new_profile.end(), baseline.begin(), baseline.end());
+                new_profile.insert(new_profile.end(), heat_ranked.begin(), heat_ranked.end());
+                profile.swap(new_profile);
+
+                const size_t n_baseline = baseline.size();
+                const size_t n_heat = heat_ranked.size();
+                std::fprintf(stderr, "strata generate: STRATA_BALANCED_FILL=1: %zu baseline pairs (%lld per layer) + "
+                                     "%zu heat-ranked pairs = %zu total\n",
+                             n_baseline, (long long) baseline_per_layer, n_heat, profile.size());
+            } else {
+                std::fprintf(stderr, "strata generate: STRATA_BALANCED_FILL: skipped (total_slots %lld < baseline_total %lld)\n",
+                             (long long) total_slots, (long long) baseline_total);
+            }
+        }
         // Round 328 warned here that the GPU hit path was wrong (tokens diverged from a cache-off run from
         // token 0). That fault was fixed long since (native_expert_parity, expert_parity, the grouped kernels'
         // tests), and the warning outlived it (issue #23). What remains is rounding: a GPU expert and the CPU's
@@ -15467,6 +15538,17 @@ int main(int argc, char** argv) {
             }
         }
         drive.d.pcie_num = std::max(0, std::min(256, (int) (o.pcie_frac * 256.0 + 0.5)));
+        // STRATA_BUS_DYN (Basalt port): the per-regime share walk replaces the fixed share; the probe reads the
+        // previous window's staging event through the plan sink's ctx (non-blocking).  Off by default.
+        {
+            static const bool bus_dyn = [] { const char* v = std::getenv("STRATA_BUS_DYN"); return v && std::atoi(v) != 0; }();
+            if (bus_dyn) {
+                drive.d.bus_dyn = true;
+                drive.d.bus_gbps = o.pcie_probe_gbps;   // the timing share's bus_us (dispatch falls back to 25.0)
+                std::fprintf(stderr, "strata serve: STRATA_BUS_DYN=1: Basalt batch timing share (cpu_us 35 us vs bus_us from %.1f GB/s), row-aware picks\n",
+                             o.pcie_probe_gbps);
+            }
+        }
         const bool all_experts_resident = !host_res.empty() &&
             std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; });
         // STRATA_ROUTE_TAIL_SKIP: OFF BY DEFAULT on every backend (owner decision 2026-11-19, engine 0.1.63; 0.1.42 to 0.1.62 set rank 7 here on CUDA and on
@@ -15887,30 +15969,116 @@ int main(int argc, char** argv) {
         auto adapt = [&](const std::vector<float>& usage_snap) -> bool {
             if (!pending.empty()) return true;   // the previous swaps are still in flight
             if (remote_opt && !remote_opt->adapt(usage_snap, host_res, pending, o.adapt_swaps, *srcp)) return false;
-            struct Swap { float gain; int32_t layer, in, out; };
+            struct Swap { float gain; int32_t layer, in, out, lout; };
             std::vector<Swap> swaps;
-            std::vector<std::pair<float, int32_t>> cand, vict;
-            for (int64_t l = 0; l < g.n_layers; ++l) {
-                // STRATA_ADAPT_FETCH=2: where the PCIe share fetched since the last round, its fetchable experts are
-                // the admission's; the tier keeps the rest (no share there, or not pinned)
-                const bool fetched = drive.d.fetch_admit == 2 && !drive.d.fetch_avail.empty() && drive.d.fetch_avail[(size_t) l];
-                if (!drive.d.fetch_avail.empty()) drive.d.fetch_avail[(size_t) l] = 0;
-                cand.clear();
-                vict.clear();
-                const float* u = usage_snap.data() + l * g.n_expert;
-                const int32_t* r = host_res.data() + l * g.n_expert;
-                for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                    if (r[e] < 0) { if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e))) cand.emplace_back(u[e], e); }
-                    else if (pinned_pair.empty() || pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) e] == 0) vict.emplace_back(u[e], e);
+            // STRATA_RANK_ACROSS (opt-in, Basalt port): SwapRanker::across (tier_rank.hpp:30-80) - one global pool
+            // instead of per-layer pairing.  Every layer's blob is one size on this pack (40 x 1671168 B), so a
+            // slot takes any layer's expert; lout names the layer whose slot a swap frees.  Ties break on
+            // (profile rank, layer, expert) - deterministic, so equal-usage pairs stop re-pairing every round.
+            // The once channel fills the base share's leftovers against victims colder than half the admission
+            // bar.  Off (default): the per-layer pairing below, unchanged.  A layer split keeps the per-layer path
+            // (a slot stays in its stage's own cache).
+            static const bool rank_across = [] {
+                const char* v = std::getenv("STRATA_RANK_ACROSS");
+                const bool on = v != nullptr && std::atoi(v) != 0;
+                if (on)
+                    std::fprintf(stderr, "strata serve: STRATA_RANK_ACROSS=1: SwapRanker::across - global cross-layer pairing, tie-break (profile rank, layer, expert), once channel (bar 1.0, cap 16)\n");
+                return on;
+            }();
+            if (rank_across && !multi_gpu) {
+                struct Entry { float usage; int32_t rank, layer, expert; };
+                const auto better = [&](const Entry& a, const Entry& b) {   // tier_rank.hpp:134-136
+                    if (a.usage != b.usage) return a.usage > b.usage;
+                    return a.rank != b.rank ? a.rank < b.rank : (a.layer != b.layer ? a.layer < b.layer : a.expert < b.expert);
+                };
+                const auto worse = [&](const Entry& a, const Entry& b) {   // tier_rank.hpp:137-139
+                    if (a.usage != b.usage) return a.usage < b.usage;
+                    return a.rank != b.rank ? a.rank > b.rank : (a.layer != b.layer ? a.layer > b.layer : a.expert > b.expert);
+                };
+                auto sort_prefix = [](std::vector<Entry>& v, size_t n, const auto& cmp) {   // tier_rank.hpp:140-146
+                    if (n == 0 || v.empty()) return;
+                    const auto mid = v.begin() + (ptrdiff_t) std::min(n, v.size());
+                    if (mid != v.end()) std::nth_element(v.begin(), mid, v.end(), cmp);
+                    std::sort(v.begin(), mid, cmp);
+                };
+                constexpr float once_bar = 1.0f;   // tier_rank.hpp:31-32
+                constexpr size_t once_cap = 16;
+                const size_t cap = (size_t) o.adapt_swaps;
+                std::vector<Entry> cand, vict, once;
+                cand.reserve(usage_snap.size());
+                vict.reserve(usage_snap.size());
+                once.reserve(usage_snap.size());
+                for (int32_t l = 0; l < g.n_layers; ++l) {
+                    // STRATA_ADAPT_FETCH=2: where the PCIe share fetched since the last round, its fetchable experts are
+                    // the admission's; the tier keeps the rest (no share there, or not pinned)
+                    const bool fetched = drive.d.fetch_admit == 2 && !drive.d.fetch_avail.empty() && drive.d.fetch_avail[(size_t) l];
+                    if (!drive.d.fetch_avail.empty()) drive.d.fetch_avail[(size_t) l] = 0;
+                    for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
+                        const size_t i = (size_t) l * (size_t) g.n_expert + (size_t) e;
+                        const float u = usage_snap[i];
+                        if (host_res[i] >= 0) {
+                            if (pinned_pair.empty() || pinned_pair[i] == 0) vict.push_back({u, prof_rank[i], l, e});
+                        } else if (u >= 1.5f) {   // Basalt's admission bar (tier_rank.hpp:48); Strata's structural holds apply
+                            if (!(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) &&
+                                !helper_holds(l, e) && !(fetched && srcp->pinned(l, e)))
+                                cand.push_back({u, prof_rank[i], l, e});
+                        } else if (u >= once_bar && !(peer.valid() && peer.has(l, e)) &&
+                                   !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) &&
+                                   !(fetched && srcp->pinned(l, e))) {
+                            once.push_back({u, prof_rank[i], l, e});
+                        }
+                    }
                 }
-                if (cand.empty() || vict.empty()) continue;
-                std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
-                const size_t nc = std::min(cand.size(), vict.size());
-                std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
-                                  [](auto& a, auto& b) { return a.first < b.first; });
-                for (size_t i = 0; i < nc; ++i) {
-                    if (cand[i].first < vict[i].first + o.adapt_min_gain) break;
-                    swaps.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second});
+                const size_t pairs = std::min({cand.size(), vict.size(), cap});
+                const size_t vict_needed = once.empty() ? pairs : std::min(vict.size(), std::max(pairs, cap));
+                sort_prefix(cand, pairs, better);
+                sort_prefix(vict, vict_needed, worse);
+                // Descending candidates and ascending victims already give nonincreasing gains, in pairing order on ties.
+                size_t ranked = 0;
+                for (; ranked < pairs; ++ranked) {
+                    const Entry& c = cand[ranked];
+                    const Entry& v = vict[ranked];
+                    if (c.usage < v.usage + o.adapt_min_gain) break;
+                    if (ranked < cap) swaps.push_back({c.usage - v.usage, c.layer, c.expert, v.expert, v.layer});
+                }
+                if (swaps.size() < cap) {
+                    // The base share isn't filled: the once pass takes only the colder victims left just after the
+                    // main pairs, in the same order (tier_rank.hpp:66-78).  A victim must be colder than the
+                    // admission bar minus once_bar; the candidate needs once_bar of gain over it.
+                    const size_t first = swaps.size();
+                    const size_t room = std::min({cap - first, once_cap, once.size(), vict_needed - first});
+                    sort_prefix(once, room, better);
+                    for (size_t j = 0; j < room; ++j) {
+                        const Entry& c = once[j];
+                        const Entry& v = vict[first + j];
+                        if (!(v.usage < 1.5f - once_bar) || c.usage < v.usage + once_bar) break;
+                        swaps.push_back({c.usage - v.usage, c.layer, c.expert, v.expert, v.layer});
+                    }
+                }
+            } else {
+                std::vector<std::pair<float, int32_t>> cand, vict;
+                for (int64_t l = 0; l < g.n_layers; ++l) {
+                    // STRATA_ADAPT_FETCH=2: where the PCIe share fetched since the last round, its fetchable experts are
+                    // the admission's; the tier keeps the rest (no share there, or not pinned)
+                    const bool fetched = drive.d.fetch_admit == 2 && !drive.d.fetch_avail.empty() && drive.d.fetch_avail[(size_t) l];
+                    if (!drive.d.fetch_avail.empty()) drive.d.fetch_avail[(size_t) l] = 0;
+                    cand.clear();
+                    vict.clear();
+                    const float* u = usage_snap.data() + l * g.n_expert;
+                    const int32_t* r = host_res.data() + l * g.n_expert;
+                    for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
+                        if (r[e] < 0) { if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e))) cand.emplace_back(u[e], e); }
+                        else if (pinned_pair.empty() || pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) e] == 0) vict.emplace_back(u[e], e);
+                    }
+                    if (cand.empty() || vict.empty()) continue;
+                    std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
+                    const size_t nc = std::min(cand.size(), vict.size());
+                    std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
+                                      [](auto& a, auto& b) { return a.first < b.first; });
+                    for (size_t i = 0; i < nc; ++i) {
+                        if (cand[i].first < vict[i].first + o.adapt_min_gain) break;
+                        swaps.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second, (int32_t) l});
+                    }
                 }
             }
             std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
@@ -15953,7 +16121,7 @@ int main(int argc, char** argv) {
             std::vector<int32_t> fenced_slots;
             if (adapt_fence && !swaps.empty()) {
                 for (const Swap& s : swaps) {
-                    const size_t out = (size_t) s.layer * g.n_expert + s.out;
+                    const size_t out = (size_t) s.lout * g.n_expert + s.out;   // STRATA_RANK_ACROSS: the victim's slot
                     fenced_slots.push_back(host_res[out]);
                     host_res[out] = strata::core::kNotResident;
                 }
@@ -15975,7 +16143,9 @@ int main(int argc, char** argv) {
                     if (slow_us > 0)
                         cudaLaunchHostFunc(adapt_stream, [](void* p) { std::this_thread::sleep_for(std::chrono::microseconds(*(int*) p)); }, &slow_arg);
                 }
-                const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.layer * g.n_expert + s.out;
+                // STRATA_RANK_ACROSS: the slot freed is the victim's (wherever it lives); the incoming expert's own
+                // index stays at its layer.  Unbind (host_res[out] below, before the copy runs) then bind when it lands.
+                const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.lout * g.n_expert + s.out;
                 const int32_t slot = fenced_slots.empty() ? host_res[out] : fenced_slots[si];
                 const uint8_t* b = srcp->blob_stable(s.layer, s.in);
                 nib::guard_raw(s.layer, "the adaptive tier's copy in");
@@ -15988,7 +16158,7 @@ int main(int argc, char** argv) {
                     cp_bytes.push_back((size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer));
                     main_live = true;
                     host_res[out] = strata::core::kNotResident;
-                    srcp->prefetch(s.layer, s.out);
+                    srcp->prefetch(s.lout, s.out);   // STRATA_RANK_ACROSS: the evicted one is the victim's
                     pending.emplace_back((int32_t) in, slot);
                     if (!drive.d.in_flight.empty()) drive.d.in_flight[in] = 1;   // STRATA_ADAPT_FETCH leaves it alone
                     continue;
@@ -16004,7 +16174,7 @@ int main(int argc, char** argv) {
                 if (gs) gs->adapt_live = true;
                 else main_live = true;
                 host_res[out] = strata::core::kNotResident;   // evicted now: the CPU computes it meanwhile
-                srcp->prefetch(s.layer, s.out);   // a file-backed arena released its pages: read them back ahead
+                srcp->prefetch(s.lout, s.out);   // STRATA_RANK_ACROSS: the evicted one is the victim's; its file pages read ahead
                 pending.emplace_back((int32_t) in, slot);      // resident once the copy has landed
                 if (aov && (si + 1 == swaps.size() || swaps[si + 1].layer != s.layer) &&
                     (agate.hland != nullptr
@@ -16021,7 +16191,7 @@ int main(int argc, char** argv) {
                 if (!drive.d.in_flight.empty()) drive.d.in_flight[in] = 1;   // STRATA_ADAPT_FETCH leaves it alone
             }
             if (drive.d.evict_sync && !swaps.empty()) {   // the evicted ones are misses now (see the pre-launch hook)
-                for (const Swap& s : swaps) drive.d.res_dirty_idx.push_back((int32_t) (s.layer * g.n_expert + s.out));
+                for (const Swap& s : swaps) drive.d.res_dirty_idx.push_back((int32_t) (s.lout * g.n_expert + s.out));   // STRATA_RANK_ACROSS: the victim's index
                 drive.d.res_dirty = true;
             }
             if (!cp_dst.empty() && strata::core::copy_blobs(cp_dst.data(), cp_src.data(), cp_bytes.data(), cp_dst.size(),
@@ -22349,6 +22519,38 @@ int main(int argc, char** argv) {
             if (mtp_room_open && room_close("prompt done") != 0) return 1;
             if (head_restore() != 0) return 1;
             tr("prompt done (slots refilled)");
+            // STRATA_SOLO_SEED (mechanism four, Option A / Strata-native): the prompt is fully read and its verify
+            // windows already counted its routing into drive.d.usage.  For a SOLO request, boost the experts the
+            // prompt repeatedly routed to so the adaptive tier swaps them in from the first decode window instead of
+            // learning them slowly.  Guards (strict): solo only (n_running <= 1); resident experts excluded (already
+            // in VRAM); only repeated hotspots (usage > 1.0, filtering single-hit noise); global Top-32 by usage;
+            // boost to max(usage*2.5, 3.0) - enough to cross the swap gate, not so much they hold slots forever.
+            static const bool solo_seed_env = [] {
+                const char* v = std::getenv("STRATA_SOLO_SEED");
+                return v != nullptr && std::atoi(v) != 0;
+            }();
+            if (solo_seed_env) {
+                int n_running = 0;
+                for (const BSlot& sl : bs) if (sl.active) ++n_running;
+                if (n_running <= 1 && !drive.d.usage.empty() && host_res.size() == drive.d.usage.size()) {
+                    constexpr size_t kSeedTop = 32;
+                    std::vector<std::pair<float, size_t>> rank;
+                    for (size_t i = 0; i < drive.d.usage.size(); ++i) {
+                        if (host_res[i] >= 0) continue;            // resident: in VRAM, no swap needed
+                        if (drive.d.usage[i] <= 1.0f) continue;    // single-hit noise: only repeated hotspots
+                        rank.emplace_back(drive.d.usage[i], i);
+                    }
+                    const size_t k = std::min(rank.size(), kSeedTop);
+                    if (k > 0) {
+                        std::partial_sort(rank.begin(), rank.begin() + (ptrdiff_t) k, rank.end(),
+                                          [](const auto& a, const auto& b) { return a.first > b.first; });
+                        for (size_t j = 0; j < k; ++j) {
+                            float& u = drive.d.usage[rank[j].second];
+                            u = std::max(u * 2.5f, 3.0f);
+                        }
+                    }
+                }
+            }
             if (il_parts > 0)
                 std::fprintf(stderr, "strata batch: the prompt was read in %lld parts, the slots decoding %.0f ms between "
                                      "them\n", (long long) il_parts + 1, il_ms);
@@ -25448,7 +25650,7 @@ int main(int argc, char** argv) {
                 return true;   // the previous swaps are still in flight
             }
             if (trace_adapt) std::fprintf(stderr, "strata: ADAPT round=%lld considering\n", (long long) adapt_rounds);
-            struct Swap { float gain; int32_t layer, in, out; };
+            struct Swap { float gain; int32_t layer, in, out, lout; };   // lout = layer: this path stays per-layer
             std::vector<Swap> swaps;
             std::vector<std::pair<float, int32_t>> cand, vict;
             for (int64_t l = 0; l < g.n_layers; ++l) {
@@ -25471,7 +25673,7 @@ int main(int argc, char** argv) {
                                   [](auto& a, auto& b) { return a.first < b.first; });
                 for (size_t i = 0; i < nc; ++i) {
                     if (cand[i].first < vict[i].first + 1.5f) break;
-                    swaps.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second});
+                    swaps.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second, (int32_t) l});
                 }
             }
             std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
