@@ -304,20 +304,17 @@ std::unique_ptr<HipLtState> create_hipblaslt_state(void* workspace, size_t works
 
     if (from_package) {
         const std::string dir = own_tuning_dir();
-        path_own = dir.empty() ? "" : (dir + arch + "-hipblaslt-" + std::to_string(version) + ".txt");
-        std::FILE* f = path_own.empty() ? nullptr : std::fopen(path_own.c_str(), "rb");
-        if (f == nullptr) {
-            std::fprintf(stderr, "prefill gemm: hipBLASLt heuristic enabled (%s, version %d)\n",
-                         arch.c_str(), version);
-            return state;
-        }
+        if (dir.empty()) return nullptr;
+        path_own = dir + arch + "-hipblaslt-" + std::to_string(version) + ".txt";
+        std::FILE* f = std::fopen(path_own.c_str(), "rb");
+        if (f == nullptr) return nullptr;       // no table for this card and hipBLASLt version beside the engine: plain hipBLAS as before
         std::fclose(f);
         path = path_own.c_str();
     }
     std::string error;
     if (!state->table.load(path, arch, version, error)) {
-        std::fprintf(stderr, "prefill gemm: %s; using hipBLASLt heuristic\n", error.c_str());
-        return state;
+        std::fprintf(stderr, "prefill gemm: %s; using hipBLASEx\n", error.c_str());
+        return nullptr;
     }
     std::fprintf(stderr, "prefill gemm: hipBLASLt tuning enabled (%zu rows, %s, version %d)\n",
                  state->table.rows().size(), arch.c_str(), version);
@@ -335,80 +332,53 @@ HipLtCachedAlgo resolve_hipblaslt_algo(HipLtState& state, strata::prefill::hipbl
 
     HipLtCachedAlgo resolved;
     const bool verbose = std::getenv("STRATA_HIPBLASLT_VERBOSE") != nullptr;
+    const auto* row = state.table.closest(type, n, k, ldy, t);
+    if (!row) {
+        if (verbose) {
+            std::fprintf(stderr, "prefill gemm: Lt fallback; no calibration for dtype=%s T=%d N=%d K=%d ldy=%d\n",
+                         type == strata::prefill::hipblaslt::InputType::bf16 ? "bf16" : "f16", t, n, k, ldy);
+        }
+        return state.cache.emplace(key, resolved).first->second;
+    }
+
     HipLtDescriptors desc;
     const hipDataType input_type = type == strata::prefill::hipblaslt::InputType::bf16 ? HIP_R_16BF : HIP_R_16F;
     if (!desc.init(input_type, t, n, k, ldy)) {
         return state.cache.emplace(key, resolved).first->second;
     }
 
-    const float alpha = 1.0f;
-    const auto* row = state.table.closest(type, n, k, ldy, t);
-    if (row) {
-        std::vector<int> solution_ids{row->solution_id};
-        std::vector<hipblasLtMatmulHeuristicResult_t> candidates;
-        if (hipblaslt_ext::getAlgosFromIndex(state.handle, solution_ids, candidates) != HIPBLAS_STATUS_SUCCESS ||
-            candidates.empty() || candidates.front().state != HIPBLAS_STATUS_SUCCESS ||
-            hipblaslt_ext::getIndexFromAlgo(candidates.front().algo) != row->solution_id) {
-            if (verbose) {
-                std::fprintf(stderr, "prefill gemm: Lt fallback; solution %d unavailable for T=%d N=%d K=%d ldy=%d\n",
-                             row->solution_id, t, n, k, ldy);
-            }
-            return state.cache.emplace(key, resolved).first->second;
-        }
-        size_t required_workspace = 0;
-        auto algo = candidates.front().algo;
-        if (hipblaslt_ext::matmulIsAlgoSupported(state.handle, desc.op, &alpha, desc.a, desc.b, &beta, desc.c, desc.c,
-                                                 algo, required_workspace) != HIPBLAS_STATUS_SUCCESS) {
-            if (verbose) {
-                std::fprintf(stderr, "prefill gemm: Lt fallback; solution %d rejects actual T=%d N=%d K=%d ldy=%d beta=%.9g\n",
-                             row->solution_id, t, n, k, ldy, beta);
-            }
-            return state.cache.emplace(key, resolved).first->second;
-        }
-        resolved.supported = true;
-        resolved.algo = algo;
-        resolved.workspace_bytes = required_workspace;
+    std::vector<int> solution_ids{row->solution_id};
+    std::vector<hipblasLtMatmulHeuristicResult_t> candidates;
+    if (hipblaslt_ext::getAlgosFromIndex(state.handle, solution_ids, candidates) != HIPBLAS_STATUS_SUCCESS ||
+        candidates.empty() || candidates.front().state != HIPBLAS_STATUS_SUCCESS ||
+        hipblaslt_ext::getIndexFromAlgo(candidates.front().algo) != row->solution_id) {
         if (verbose) {
-            std::fprintf(stderr,
-                         "prefill gemm: Lt solution=%d dtype=%s T=%d N=%d K=%d ldy=%d beta=%.9g workspace=%zu\n",
-                         row->solution_id, type == strata::prefill::hipblaslt::InputType::bf16 ? "bf16" : "f16", t, n,
-                         k, ldy, beta, required_workspace);
+            std::fprintf(stderr, "prefill gemm: Lt fallback; solution %d unavailable for T=%d N=%d K=%d ldy=%d\n",
+                         row->solution_id, t, n, k, ldy);
         }
         return state.cache.emplace(key, resolved).first->second;
     }
 
-    // No tuning table entry (e.g. gfx1201): query hipBLASLt heuristic directly.
-    hipblasLtMatmulPreference_t pref = nullptr;
-    if (hipblasLtMatmulPreferenceCreate(&pref) != HIPBLAS_STATUS_SUCCESS) {
+    const float alpha = 1.0f;
+    size_t required_workspace = 0;
+    auto algo = candidates.front().algo;
+    if (hipblaslt_ext::matmulIsAlgoSupported(state.handle, desc.op, &alpha, desc.a, desc.b, &beta, desc.c, desc.c,
+                                             algo, required_workspace) != HIPBLAS_STATUS_SUCCESS) {
+        if (verbose) {
+            std::fprintf(stderr, "prefill gemm: Lt fallback; solution %d rejects actual T=%d N=%d K=%d ldy=%d beta=%.9g\n",
+                         row->solution_id, t, n, k, ldy, beta);
+        }
         return state.cache.emplace(key, resolved).first->second;
     }
-    const size_t max_ws = state.workspace_bytes;
-    (void) hipblasLtMatmulPreferenceSetAttribute(pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_ws, sizeof(max_ws));
-    hipblasLtMatmulHeuristicResult_t hres[8];
-    int hret = 0;
-    const auto hst = hipblasLtMatmulAlgoGetHeuristic(state.handle, desc.op, desc.a, desc.b, desc.c, desc.c, pref, 8, hres, &hret);
-    (void) hipblasLtMatmulPreferenceDestroy(pref);
-    if (hst == HIPBLAS_STATUS_SUCCESS) {
-        for (int i = 0; i < hret; ++i) {
-            if (hres[i].state != HIPBLAS_STATUS_SUCCESS) continue;
-            size_t required_workspace = 0;
-            if (hipblaslt_ext::matmulIsAlgoSupported(state.handle, desc.op, &alpha, desc.a, desc.b, &beta, desc.c, desc.c,
-                                                     hres[i].algo, required_workspace) != HIPBLAS_STATUS_SUCCESS) {
-                continue;
-            }
-            if (required_workspace > state.workspace_bytes) continue;
-            resolved.supported = true;
-            resolved.algo = hres[i].algo;
-            resolved.workspace_bytes = required_workspace;
-            if (verbose) {
-                std::fprintf(stderr,
-                             "prefill gemm: Lt heuristic idx=%d dtype=%s T=%d N=%d K=%d ldy=%d beta=%.9g workspace=%zu\n",
-                             hipblaslt_ext::getIndexFromAlgo(hres[i].algo),
-                             type == strata::prefill::hipblaslt::InputType::bf16 ? "bf16" : "f16", t, n, k, ldy, beta,
-                             required_workspace);
-            }
-            break;
-        }
+
+    resolved.supported = true;
+    resolved.algo = algo;
+    resolved.workspace_bytes = required_workspace;
+    if (verbose) {
+        std::fprintf(stderr,
+                     "prefill gemm: Lt solution=%d dtype=%s T=%d N=%d K=%d ldy=%d beta=%.9g workspace=%zu\n",
+                     row->solution_id, type == strata::prefill::hipblaslt::InputType::bf16 ? "bf16" : "f16", t, n,
+                     k, ldy, beta, required_workspace);
     }
     return state.cache.emplace(key, resolved).first->second;
 }
@@ -431,57 +401,6 @@ bool try_hipblaslt(void* opaque_state, strata::prefill::hipblaslt::InputType typ
     if (!state || t <= 0 || n <= 0 || k <= 0 || t > INT_MAX || n > INT_MAX || k > INT_MAX || ldy > INT_MAX ||
         ldy < n) {
         return false;
-    }
-    // When no tuning table row exists (e.g. gfx1201) and beta == 0 with t >= 256, benchmark top-8 heuristics once per shape.
-    HipLtCallKey key;
-    {
-        uint32_t beta_bits = 0;
-        std::memcpy(&beta_bits, &beta, sizeof(beta));
-        key = {type, (int) t, (int) n, (int) k, (int) ldy, beta_bits};
-    }
-    if (state->table.rows().empty() && beta == 0.0f && t >= 256 && state->cache.find(key) == state->cache.end()) {
-        HipLtDescriptors d0;
-        const hipDataType it = type == strata::prefill::hipblaslt::InputType::bf16 ? HIP_R_16BF : HIP_R_16F;
-        HipLtCachedAlgo best;
-        if (d0.init(it, (int) t, (int) n, (int) k, (int) ldy, (int) ldx)) {
-            hipblasLtMatmulPreference_t pref = nullptr;
-            if (hipblasLtMatmulPreferenceCreate(&pref) == HIPBLAS_STATUS_SUCCESS) {
-                const size_t max_ws = state->workspace_bytes;
-                (void) hipblasLtMatmulPreferenceSetAttribute(pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_ws, sizeof(max_ws));
-                hipblasLtMatmulHeuristicResult_t hres[8];
-                int hret = 0;
-                const float alpha = 1.0f;
-                if (hipblasLtMatmulAlgoGetHeuristic(state->handle, d0.op, d0.a, d0.b, d0.c, d0.c, pref, 8, hres, &hret) == HIPBLAS_STATUS_SUCCESS && hret > 0) {
-                    hipEvent_t e0 = nullptr, e1 = nullptr;
-                    (void) hipEventCreate(&e0); (void) hipEventCreate(&e1);
-                    float best_ms = 1e9f;
-                    for (int i = 0; i < hret; ++i) {
-                        if (hres[i].state != HIPBLAS_STATUS_SUCCESS) continue;
-                        size_t req_ws = 0;
-                        if (hipblaslt_ext::matmulIsAlgoSupported(state->handle, d0.op, &alpha, d0.a, d0.b, &beta, d0.c, d0.c, hres[i].algo, req_ws) != HIPBLAS_STATUS_SUCCESS ||
-                            req_ws > state->workspace_bytes) continue;
-                        void* ws_p = req_ws > 0 ? state->workspace : nullptr;
-                        if (hipblasLtMatmul(state->handle, d0.op, &alpha, w, d0.a, x, d0.b, &beta, y, d0.c, y, d0.c, &hres[i].algo, ws_p, req_ws, (hipStream_t) stream) != HIPBLAS_STATUS_SUCCESS) continue;
-                        if (e0 && e1) {
-                            (void) hipEventRecord(e0, (hipStream_t) stream);
-                            for (int r = 0; r < 2; ++r)
-                                (void) hipblasLtMatmul(state->handle, d0.op, &alpha, w, d0.a, x, d0.b, &beta, y, d0.c, y, d0.c, &hres[i].algo, ws_p, req_ws, (hipStream_t) stream);
-                            (void) hipEventRecord(e1, (hipStream_t) stream);
-                            (void) hipEventSynchronize(e1);
-                            float ms = 1e9f;
-                            (void) hipEventElapsedTime(&ms, e0, e1);
-                            if (ms < best_ms) { best_ms = ms; best.supported = true; best.algo = hres[i].algo; best.workspace_bytes = req_ws; }
-                        } else if (!best.supported) {
-                            best.supported = true; best.algo = hres[i].algo; best.workspace_bytes = req_ws;
-                        }
-                    }
-                    if (e0) (void) hipEventDestroy(e0);
-                    if (e1) (void) hipEventDestroy(e1);
-                }
-                (void) hipblasLtMatmulPreferenceDestroy(pref);
-            }
-        }
-        state->cache.emplace(key, best);
     }
     const auto resolved = resolve_hipblaslt_algo(*state, type, (int) t, (int) n, (int) k, (int) ldy, beta);
     if (!resolved.supported) {
