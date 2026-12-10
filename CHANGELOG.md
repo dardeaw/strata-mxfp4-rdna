@@ -1,5 +1,27 @@
 # Changelog
 
+## v0.7.1 — Serve Reasoning Metadata & Qwen4 Effort Remap — 2026-12-10
+
+Release [`v0.7.1`](https://github.com/dardeaw/strata-mxfp4-rdna/releases/tag/v0.7.1).
+Source: sealed production engine (`a1f16e8f1`, `stable-c4-146-every8`) plus serve-layer changes;
+running on RX 9070 (gfx1201) via `strata-qwen4-35b.service` (drop-in `zz-sealed.conf`, exp-adapt-v2.json).
+
+### Changes since v0.7.0
+- `845eb7a4c` **feat(serve)**: `/v1/models` now exposes per-model reasoning capability in two shapes —
+  the rich native `reasoning` object (support/can_disable/can_select_effort/efforts/default/budget) and the
+  models.dev-standard `reasoning_options` array (`[{type:"effort",values:[none,low,high,xhigh]},
+  {type:"budget_tokens",min:1,max:1024}]`) — so OpenAI-compatible clients can build correct per-model
+  effort menus without a provider table. Qwen4: efforts low/high/xhigh, budget 1..1024 (config
+  `reasoning_budget_tokens`), default off (`reasoning_effort: none` in exp-adapt-v2.json).
+- `0c8c165a8` **fix(qwen4)**: client effort word `high` now maps to template `xhigh` (`EFFORT` map),
+  so TUI Low/Medium/High collapse to three distinct levels (low/high/xhigh) instead of duplicating;
+  the Qwen4 template rejects `medium`/`max` anyway.
+
+### Deployment note
+- systemd unit now runs the sealed config via drop-in `/etc/systemd/system/strata-qwen4-35b.service.d/zz-sealed.conf`
+  (ExecStart -> exp-adapt-v2.json); service enabled for boot persistence. The previous manual orphan
+  process on :8081 was replaced by the unit.
+
 ## v0.7.0 — Qwen4-35B-A3B MXFP4 Sealed Production (stable-20261209-2) — 2026-12-10
 
 Release [`v0.7.0`](https://github.com/dardeaw/strata-mxfp4-rdna/releases/tag/v0.7.0).
