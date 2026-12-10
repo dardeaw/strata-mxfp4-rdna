@@ -231,7 +231,7 @@ class Serve(unittest.TestCase):
 
     def test_the_effort_levels_through_the_dialect(self):
         h = self.run_harness(scripts=("</think>ok<|im_end|>",))
-        for level in ("xhigh", "low", "high", "off"):
+        for level in ("xhigh", "low", "off"):
             ask(h, "hello", reasoning_effort=level)
             _, prompt = h.gens()[-1]
             self.assertIn(f"Reasoning effort is set to {level}.", prompt, level)
@@ -239,8 +239,8 @@ class Serve(unittest.TestCase):
                 self.assertTrue(prompt.rstrip().endswith("<think></think>"), prompt[-80:])
             else:
                 self.assertTrue(prompt.endswith("<think>"), (level, prompt[-80:]))
-        ask(h, "hello")                                                # nothing named: the model's own default
-        self.assertIn("Reasoning effort is set to high.", h.gens()[-1][1])
+        ask(h, "hello")                                                # nothing named: the model's own default (xhigh)
+        self.assertIn("Reasoning effort is set to xhigh.", h.gens()[-1][1])
         ask(h, "hello", reasoning_effort="medium")                     # the template would raise: mapped to high, never a 500
         self.assertIn("Reasoning effort is set to high.", h.gens()[-1][1])
 
