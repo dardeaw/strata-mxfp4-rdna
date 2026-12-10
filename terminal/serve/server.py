@@ -8283,6 +8283,24 @@ def make_handler(svc: Service):
                              "meta": {"n_ctx": ctx, "llamaswap": {"max_output_tokens": cap}},
                              "architecture": {"input_modalities": ["text", "image"] if svc.has_vision() else ["text"],
                                               "output_modalities": ["text"]}}
+                    # Reasoning capability per family, so clients can build effort menus from /v1/models:
+                    # the rich native shape plus models.dev's `reasoning_options` array (same derivation MBufo uses).
+                    fam = getattr(svc, "family", None)
+                    if fam == "qwen4":   # serve/qwen4_dialect.py: the template accepts off/low/high/xhigh only
+                        budget = int(getattr(svc, "reasoning_budget_tokens", 0) or 0)
+                        dflt = svc.effort_default()
+                        enabled = dflt not in (None, "", "none", "off", "minimal", "disabled", "false")
+                        model["reasoning"] = {
+                            "support": "native", "can_disable": True, "can_select_effort": True,
+                            "supports_budget": bool(svc.reasoning_budget_configured),
+                            "efforts": ["low", "high", "xhigh"],
+                            "default_effort": ("off" if not enabled else dflt if dflt in ("low", "high", "xhigh") else "high"),
+                            "default_enabled": enabled,
+                            "max_budget_tokens": budget or None}
+                        model["reasoning_options"] = [{"type": "effort",
+                                                       "values": ["none", "low", "high", "xhigh"]}]
+                        if budget:
+                            model["reasoning_options"].append({"type": "budget_tokens", "min": 1, "max": budget})
                     if not loaded and (svc.idle_unload_s or getattr(svc.engine, "unloaded", False)):
                         model["status"] = {"value": "unloaded"}   # like llama-server's router: listed, loads on use
                         loaded = True
