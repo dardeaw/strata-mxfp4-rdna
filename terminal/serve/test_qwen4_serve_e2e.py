@@ -231,8 +231,8 @@ class Serve(unittest.TestCase):
 
     def test_the_effort_levels_through_the_dialect(self):
         h = self.run_harness(scripts=("</think>ok<|im_end|>",))
-        # Client words -> template-rendered results (EFFORT map: xhigh->xhigh, medium->high, low->low, off->off)
-        for client_word, template_level in (("xhigh", "xhigh"), ("medium", "high"), ("low", "low"), ("off", "off")):
+        # Client words -> template-rendered results (EFFORT map: xhigh->xhigh, medium->xhigh via high, low->low, off->off)
+        for client_word, template_level in (("xhigh", "xhigh"), ("medium", "xhigh"), ("low", "low"), ("off", "off")):
             ask(h, "hello", reasoning_effort=client_word)
             _, prompt = h.gens()[-1]
             self.assertIn(f"Reasoning effort is set to {template_level}.", prompt, client_word)
