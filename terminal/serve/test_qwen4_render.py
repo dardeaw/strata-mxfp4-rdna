@@ -66,7 +66,7 @@ class Levels(Qwen4Family):
             self.assertTrue(self.request(level).endswith("<think>"), level)            # on: the tail opens it
 
     def test_the_words_clients_use_map_to_the_four_levels(self):
-        for word, want in (("none", "off"), ("minimal", "off"), ("disabled", "off"), ("medium", "high"), ("high", "xhigh"), ("xhigh", "xhigh"), ("max", "xhigh"), ("maximum", "xhigh"), ("XHIGH", "xhigh")):
+        for word, want in (("none", "off"), ("minimal", "off"), ("disabled", "off"), ("medium", "high"), ("high", "xhigh"), ("xhigh", "xhigh"), ("max", "xhigh"), ("maximum", "xhigh"), ("XHIGH", "xhigh"), ("LOW", "low")):
             self.assertIn(f"Reasoning effort is set to {want}.", self.request(word), word)
         self.assertIn("Reasoning effort is set to off.", self.render(**FE.effort_kwargs(False)))
         with self.assertRaises(ValueError):
