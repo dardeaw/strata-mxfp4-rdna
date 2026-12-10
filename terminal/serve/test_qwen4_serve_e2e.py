@@ -240,8 +240,8 @@ class Serve(unittest.TestCase):
                 self.assertTrue(prompt.rstrip().endswith("<think></think>"), prompt[-80:])
             else:
                 self.assertTrue(prompt.endswith("<think>"), (client_word, prompt[-80:]))
-        ask(h, "hello")                                                # nothing named: the model's own default (xhigh)
-        self.assertIn("Reasoning effort is set to xhigh.", h.gens()[-1][1])
+        ask(h, "hello")                                                # nothing named: the template's own default (high)
+        self.assertIn("Reasoning effort is set to high.", h.gens()[-1][1])
         ask(h, "hello", reasoning_effort="high")                      # high maps to xhigh in EFFORT
         self.assertIn("Reasoning effort is set to xhigh.", h.gens()[-1][1])
 
