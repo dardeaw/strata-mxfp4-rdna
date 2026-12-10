@@ -59,14 +59,14 @@ class Levels(Qwen4Family):
     def test_each_level_renders_the_reference_string(self):
         self.assertEqual(self.request("xhigh"), GOLDEN["effort_xhigh"]["string"])
         self.assertEqual(self.request("low"), GOLDEN["effort_low"]["string"])
-        self.assertEqual(self.request("high"), GOLDEN["plain"]["string"])               # high is high here (Flash-Next's map sent it to xhigh)
+        self.assertEqual(self.request("high"), GOLDEN["effort_xhigh"]["string"])             # high maps to xhigh
         self.assertEqual(self.request("off"), GOLDEN["effort_off"]["string"])
         self.assertTrue(self.request("off").endswith("<think></think>"))               # off: the tail closes the thinking
         for level in ("xhigh", "low", "high"):
             self.assertTrue(self.request(level).endswith("<think>"), level)            # on: the tail opens it
 
     def test_the_words_clients_use_map_to_the_four_levels(self):
-        for word, want in (("none", "off"), ("minimal", "off"), ("disabled", "off"), ("medium", "high"), ("max", "xhigh"), ("maximum", "xhigh"), ("XHIGH", "xhigh")):
+        for word, want in (("none", "off"), ("minimal", "off"), ("disabled", "off"), ("medium", "high"), ("high", "xhigh"), ("max", "xhigh"), ("maximum", "xhigh"), ("XHIGH", "xhigh")):
             self.assertIn(f"Reasoning effort is set to {want}.", self.request(word), word)
         self.assertIn("Reasoning effort is set to off.", self.render(**FE.effort_kwargs(False)))
         with self.assertRaises(ValueError):

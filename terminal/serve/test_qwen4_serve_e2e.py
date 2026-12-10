@@ -231,7 +231,7 @@ class Serve(unittest.TestCase):
 
     def test_the_effort_levels_through_the_dialect(self):
         h = self.run_harness(scripts=("</think>ok<|im_end|>",))
-        for level in ("high", "low", "xhigh", "off"):
+        for level in ("xhigh", "low", "high", "off"):
             ask(h, "hello", reasoning_effort=level)
             _, prompt = h.gens()[-1]
             self.assertIn(f"Reasoning effort is set to {level}.", prompt, level)

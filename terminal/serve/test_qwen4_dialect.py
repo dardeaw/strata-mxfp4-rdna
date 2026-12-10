@@ -65,7 +65,7 @@ class Template(unittest.TestCase):
 
 class Efforts(unittest.TestCase):
     def test_client_words(self):
-        self.assertEqual(D.effort_kwargs("high"), {"reasoning_effort": "high"})      # not xhigh, unlike Flash-Next
+        self.assertEqual(D.effort_kwargs("high"), {"reasoning_effort": "xhigh"})      # high maps to xhigh (template rejects medium)
         self.assertEqual(D.effort_kwargs("medium"), {"reasoning_effort": "high"})
         self.assertEqual(D.effort_kwargs("max"), {"reasoning_effort": "xhigh"})
         self.assertEqual(D.effort_kwargs("low"), {"reasoning_effort": "low"})
