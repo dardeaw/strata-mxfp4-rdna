@@ -1,0 +1,38 @@
+# Changelog
+
+## v0.7.0 — Qwen4-35B-A3B MXFP4 Sealed Production (stable-20261209-2) — 2026-12-10
+
+Release [`v0.7.0`](https://github.com/dardeaw/strata-mxfp4-rdna/releases/tag/v0.7.0).
+Source: `a1f16e8f1` on branch `exp/qsa-dynamic` — the sealed production build
+(`stable-c4-146-every8`) running on RX 9070 (gfx1201, 16 GB), Core Ultra 7 265H.
+
+### Sealed configuration (exp-adapt-v2.json)
+- Model: Qwen4-35B-A3B-MXFP4_MOE + DFlash2 draft (`--spec 7 --spec-min-p 0.5 --draft-conf 0.5 --batch 4`)
+- Adaptive expert cache: `--adapt-every 8 --adapt-decay 0.85 --adapt-swaps 256 --adapt-async 1`
+- Draft skip: `STRATA_DRAFT_ADAPT_SKIP=1`, `STRATA_DRAFT_SKIP_ACC=0.35`
+- Balancing: `STRATA_BALANCED_FILL=1` (baseline 96), `STRATA_BUS_DYN=1`, `STRATA_RANK_ACROSS=0`, `STRATA_COMMIT_ASYNC_BATCH=0`
+- KV: `q4_0` + grow; prefill `auto:16384`; max-context 262144; VRAM reserve 1536 MiB
+
+### Changes since v0.5.0
+- `d785122df` perf(cpu): MXFP4 multi-token dot for CPU expert rows (opt-in `STRATA_MXFP4_MULTI=1`).
+- `5b91a0803` WIP(hc): gfx12 spin-count barrier for the persistent HC read — not usable on gfx1201, kept as reference only.
+- `86ae6a89b` perf(gpu): EXPDEC down kernel for MXFP4 (`n_ff=512`, opt-in `STRATA_EXPDEC_DOWN=1`); expdec_bench covers 39/39.
+- `f6181e947` docs(expdec): MXFP4 gate/up is a float-order difference, not bit-identical.
+- `2a7b75304` stable-20261209: BALANCED_FILL(96) + BUS_DYN + RANK_ACROSS=0 + COMMIT_SYNC=0; MXFP4 RDNA3 scale fix. c4 133 tok/s, c1p 94 tok/s.
+- `a1f16e8f1` stable-20261209-2: DF2 per-slot adaptive skip (`STRATA_DRAFT_SKIP_ACC=0.35`). c4 135 tok/s, emit halved.
+
+### Sealed benchmarks (fresh restart, RX 9070 gfx1201)
+| scenario | tok/s (run 1 / run 2) |
+|---|---|
+| c4 prose | 149.97 / 139.32 |
+| c4 struct | 154.69 / 155.05 |
+| c1 prose | 94.39 / 94.85 |
+| c1 struct | 130.23 / 129.19 |
+
+Batch profile: avg ~4.1 rows, ~23 ms/window, cache hit 97.3–97.5%, commit ~1.8 ms, emit ~1.4–1.6 ms.
+
+### Note on branch topology
+`exp/qsa-dynamic` diverged from `main` / `mxfp4-rdna` at `ffa80d731` (2026-11-02).
+It carries the q4_lite 0.1.75.1 port, RDNA3/RDNA4 prefill kernels, vision (v0.5.0 line)
+and the 2026-12-09 stable tuning. `v0.6.0` remains on `mxfp4-rdna`; this tag marks the
+sealed production line for Qwen4-35B-A3B MXFP4 on RX 9070.
