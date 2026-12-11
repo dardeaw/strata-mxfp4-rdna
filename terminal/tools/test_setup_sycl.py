@@ -109,6 +109,7 @@ class CMakeOption(unittest.TestCase):
 
 class SyclVersion(unittest.TestCase):
     def setUp(self):
+        sys.path.insert(0, str(ROOT.parent / "engine"))   # sycl/setup_intel.py lives there; do not rely on another test's import side effect
         from sycl import setup_intel
         self.mod = setup_intel
 
