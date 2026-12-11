@@ -3239,6 +3239,87 @@ __global__ void quantize_q8_1_kernel(const float* __restrict__ x, block_q8_1* __
 // kernels': the SwiGLU product is rounded on its own - it must not contract into the first add of q8_1_store's block
 // sum, as it could not when it went through memory (CUDA: __fmul_rn; HIP's __fmul_rn is a plain product, so there
 // the product is written here under contract(off)) - then q8_1_store unchanged: the same blocks, bit for bit.
+
+// STRATA_EXPDEC_GU_SWIGLU=1 (prototype, default off): expdec_gu_kernel<39>'s MXFP4 dots - ed_gu_mxfp4_rows called for
+// the gate row and for its up row (the same calls, the same bits the separate gate/up + swiglu_q8_1 passes produce) -
+// with native_gu_swiglu_kernel's layout: a block owns 32 consecutive columns, its 32 sub-warps each compute gate row r
+// and up row r, h = silu(g) * u is formed in the block (contract(off), swiglu_q8_1_entries_kernel's rounding) and warp k
+// quantizes entry k's 32 values with q8_1_store.  No gate/up floats, no second launch: the round trip through memory
+// and one launch per layer are gone; every hq value is the separate passes', bit for bit.  R = 1 (expdec_r()'s
+// default), the group stride as expdec_gu_kernel, the staging as expdec_gu_kernel's (ed_stage_entry<64, true>).
+// The dots keep expdec_gu_kernel's contract setting (default: on - the fma the separate passes' ed_gu_mxfp4_rows
+// compiles to); only the product and q8_1_store take swiglu_q8_1_entries_kernel's contract(off), so the pragma sits
+// between them, not at the function top.
+__global__ void __launch_bounds__(512) expdec_gu_swiglu_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                              const int32_t* __restrict__ grp_start,
+                                                              const int32_t* __restrict__ n_groups,
+                                                              const int32_t* __restrict__ ent_tok,
+                                                              const block_q8_1* __restrict__ xq, NativeExpertLayout L,
+                                                              block_q8_1* __restrict__ hq) {
+    constexpr int XB = 64;   // MXFP4 (TG=39): n_embd 2048, 64 blocks a row (expdec_gu_ok)
+    STRATA_SHARED_ALIGN16(int4, s_u, ED_NC * 2 * XB);
+    __shared__ float s_ds[ED_NC * XB];
+    __shared__ float sh[ED_NC][32];
+    const int tid = threadIdx.x;
+    const int sw = tid >> 4, t = tid & 15, warp = tid >> 5, lane = tid & 31;
+    const int ng = *n_groups;
+    if ((int) blockIdx.y >= ng) return;
+    const int n_ff = (int) L.n_ff;
+    const int col = (int) blockIdx.x * 32 + sw;   // the column this sub-warp owns: gate row col, up row col
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+        const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        if (e0 >= e1) continue;
+        for (int e = e0; e < e1; e += ED_NC) {
+            const int n = min(ED_NC, e1 - e);
+            if (g > (int) blockIdx.y || e > e0) iq_sync_lds();
+            for (int c = 0; c < n; ++c) ed_stage_entry<XB, true>(s_u, s_ds, c, xq + (size_t) ent_tok[e + c] * XB, tid);
+            iq_sync_lds();
+            const uint8_t* wg = blob + (size_t) col * L.gu_row;
+            const uint8_t* wu = blob + L.up_off + (size_t) col * L.gu_row;
+            float gv[ED_NC], uv[ED_NC];
+            auto run = [&](auto nc) {
+                constexpr int NC = decltype(nc)::value;
+                const uint8_t* wr_g[1] = { wg };
+                const uint8_t* wr_u[1] = { wu };
+                float sg[1][NC], su[1][NC];
+                ed_gu_mxfp4_rows<1, NC>(wr_g, s_u, s_ds, t, sg);
+                ed_gu_mxfp4_rows<1, NC>(wr_u, s_u, s_ds, t, su);
+#pragma unroll
+                for (int c = 0; c < NC; ++c) { gv[c] = sg[0][c]; uv[c] = su[0][c]; }
+            };
+            switch (n) {
+                case 1: run(std::integral_constant<int, 1>{}); break;
+                case 2: run(std::integral_constant<int, 2>{}); break;
+                case 3: run(std::integral_constant<int, 3>{}); break;
+                default: run(std::integral_constant<int, 4>{}); break;
+            }
+            {   // '#pragma clang fp' may only sit at file scope or at the start of a compound statement: this block
+                  // carries the contract(off) that swiglu_q8_1_entries_kernel applies to pairing + product +
+                  // q8_1_store; the dots above stay at the default (fma), matching expdec_gu_kernel's bits.
+#if defined(__HIPCC__)
+#pragma clang fp contract(off)
+#endif
+            // sub-lane c holds entry c's h (as native_gu_swiglu_kernel's store): the product rounded on its own, as in
+            // swiglu_q8_1_entries_kernel (HIP: contract(off) - the plain product; CUDA: __fmul_rn)
+#pragma unroll
+            for (int c = 0; c < ED_NC; ++c) {
+                if (c < n && t == c) {
+#if defined(__HIPCC__)
+                    sh[c][sw] = (gv[c] / (1.0f + __expf(-gv[c]))) * uv[c];
+#else
+                    sh[c][sw] = __fmul_rn(gv[c] / (1.0f + __expf(-gv[c])), uv[c]);
+#endif
+                }
+            }
+            __syncthreads();
+            if (warp < n) q8_1_store(sh[warp][lane], hq, (long long) (e + warp) * n_ff + (long long) blockIdx.x * 32 + lane);
+            __syncthreads();
+            }   // end contract(off) block
+        }
+    }
+}
+
 __global__ void __launch_bounds__(256) swiglu_q8_1_entries_kernel(const float* __restrict__ gate,
                                                                   const float* __restrict__ up,
                                                                   const int32_t* __restrict__ grp_start,
@@ -4528,6 +4609,9 @@ int g_expdec_d20 = env_int_or("STRATA_EXPDEC_D20", 0);      // 1: EXPDEC also fo
 int g_expdec_down = -1;
 int expdec_down_on() { if (g_expdec_down < 0) g_expdec_down = env_int_or("STRATA_EXPDEC_DOWN", 0) != 0 ? 1 : 0; return g_expdec_down; }
 int g_expdec_rb = env_int_or("STRATA_EXPDEC_RB", 0);        // gate/up rows per block (0 = auto)
+// STRATA_EXPDEC_GU_SWIGLU=1 (prototype, default off): the EXPDEC MXFP4 gate/up + SwiGLU + q8_1 in ONE launch
+// (expdec_gu_swiglu_kernel).  Off: the separate expdec_gu + swiglu_q8_1_entries passes run, unchanged baseline.
+bool g_expdec_gu_swiglu = env_on("STRATA_EXPDEC_GU_SWIGLU");
 int g_expdec_drb = env_int_or("STRATA_EXPDEC_DRB", 0);      // down rows per block (0 = auto)
 int g_expdec_minblk = env_int_or("STRATA_EXPDEC_MINBLK", 800);   // auto: the most rows per block that keep this many blocks
 int expdec_r() { return g_expdec_r == 2 ? 2 : 1; }
@@ -4623,6 +4707,24 @@ bool expdec_gu(const NativeExpertLayout& L, int64_t gy, int64_t cap_groups, cuda
         case 39: expdec_gu_t<39>(gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
         default: expdec_gu_t<22>(gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
     }
+    return true;
+}
+// STRATA_EXPDEC_GU_SWIGLU=1 (prototype, default off): the EXPDEC MXFP4 gate/up + SwiGLU + q8_1 in ONE launch
+// (expdec_gu_swiglu_kernel).  false: the env is off, EXPDEC is off, or the layout is not the fused kernel's
+// (gu_type 39, expdec_r() == 1, expdec_gu_ok) - the caller runs the separate passes, unchanged.
+bool expdec_gu_swiglu(const NativeExpertLayout& L, int64_t gy, cudaStream_t s, const unsigned long long* grp_ptr,
+                      const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X,
+                      block_q8_1* hq) {
+    if (!expdec_mode() || g_old_kernels || !g_expdec_gu_swiglu) return false;
+    if (L.gu_type != 39 || expdec_r() != 1 || !expdec_gu_ok(L)) return false;
+    static bool noted = false;
+    if (!noted) {
+        noted = true;
+        std::fprintf(stderr, "strata expdec: gate/up type 39: fused gu+SwiGLU (STRATA_EXPDEC_GU_SWIGLU=1), grid %d x %lld\n",
+                     (int) (L.n_ff / 32), (long long) gy);
+    }
+    const dim3 grid((unsigned) (L.n_ff / 32), (unsigned) gy);
+    expdec_gu_swiglu_kernel<<<grid, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
     return true;
 }
 template<int TD, int R>
@@ -7478,6 +7580,14 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #else
     const bool gs_layout = true;
 #endif
+    // STRATA_EXPDEC_GU_SWIGLU=1 (prototype, default off): the EXPDEC MXFP4 gate/up + SwiGLU + q8_1 in ONE launch -
+    // expdec_gu_kernel's ed_gu_mxfp4_rows dots (the same bits), native_gu_swiglu_kernel's 32-column layout and
+    // q8_1_store.  Runs instead of the separate expdec_gu + swiglu_q8_1_entries passes; off: neither changes.
+    if (gs_layout && !nib_layout(L) && g_exp_phase == 0 && !v1 &&
+        expdec_gu_swiglu(L, gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, hq)) {
+        gs_done = true;
+        check("native_expert_grouped/gu+swiglu expdec fused");
+    }
     if (gs_layout && !nib_layout(L) && g_exp_phase == 0 && !v1 && gu_swiglu_on() && !(expdec_mode() && !g_old_kernels && expdec_gu_ok(L))) {
         switch (L.gu_type) {
 #define STRATA_GS(T) case T: gs_done = launch_gu_swiglu<T>(L, gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, hq); break;
