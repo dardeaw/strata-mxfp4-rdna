@@ -321,13 +321,39 @@ def step_pytest(name, targets, extra=(), need_node=False, cwd=None):
             r.reason = "shard %d/%d: %d of %d test files" % (i, n, len(paths), len(files))
             if not paths:
                 return r
+        def run_once(junit, log, part):
+            cmd = [sys.executable, "-u", "-X", "faulthandler", "-m", "pytest", "-q", "-p", "no:cacheprovider", "-o", "junit_family=xunit2",
+                   "--junitxml=" + junit, "--maxfail=1000000", "--durations=25", "--durations-min=2", *extra, *part]
+            rc, secs = run_cmd(cmd, cwd or ROOT, ctx.scratch.env(), ctx.timeout(name), log)
+            r.seconds += secs
+            return rc, parse_junit(junit, r)
+
+        if name == "py-tools":
+            # Fork CI: a single pytest process over the whole tools/ tree dies on the Windows runner at
+            # ~360 s (exit 6, no junit, no traceback) whatever test it is on then, while the same suite
+            # completes on Linux. Running in file chunks keeps every process well under that and, if a
+            # chunk ever does die, names its files instead of losing the whole step.
+            last_log = ctx.scratch.path(name + ".log")
+            worst_rc = 0
+            for ci in range(0, len(paths), 15):
+                part = paths[ci:ci + 15]
+                cl = ctx.scratch.path("%s-%d.log" % (name, ci // 15))
+                last_log = cl
+                files = ", ".join(os.path.basename(p) for p in part)
+                rc, ok = run_once(ctx.scratch.path("%s-%d.xml" % (name, ci // 15)), cl, part)
+                if rc is None and not ok:
+                    r.failures.append("py-tools chunk timed out: " + files)
+                    worst_rc = 1
+                elif not ok and rc not in (0, 5):
+                    r.failures.append("pytest chunk crashed (exit %s): %s | %s" % (rc, files, " | ".join(l.strip() for l in tail(cl, 2))[:200]))
+                    worst_rc = 1
+                elif rc not in (0, 5):
+                    worst_rc = 1
+            return finish(r, worst_rc, False, last_log)
+
         junit = ctx.scratch.path(name + ".xml")
         log = ctx.scratch.path(name + ".log")
-        cmd = [sys.executable, "-u", "-X", "faulthandler", "-m", "pytest", "-q", "-p", "no:cacheprovider", "-o", "junit_family=xunit2",
-               "--junitxml=" + junit, "--maxfail=1000000", "--durations=25", "--durations-min=2", *extra, *paths]
-        rc, secs = run_cmd(cmd, cwd or ROOT, ctx.scratch.env(), ctx.timeout(name), log)
-        r.seconds = secs
-        ok = parse_junit(junit, r)
+        rc, ok = run_once(junit, log, paths)
         if rc is None and not ok:
             return finish(r, 1, True, log)
         if not ok and rc not in (0, 5):
