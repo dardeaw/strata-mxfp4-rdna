@@ -302,6 +302,10 @@ def step_pytest(name, targets, extra=(), need_node=False, cwd=None):
         if not paths:
             r.reason = "no test files found for " + " ".join(targets)
             return r
+        # pytest --ignore does NOT filter files passed explicitly on the command line,
+        # so drop ignored files from the target list ourselves (needed for file-glob targets).
+        _ign = [os.path.normpath(x[len("--ignore="):]) for x in extra if x.startswith("--ignore=")]
+        paths = [p for p in paths if not any(os.path.normpath(p) == d or os.path.normpath(p).startswith(d + os.sep) for d in _ign)]
         if ctx.shard:   # --shard I/N: every N-th test file (for a machine that allows only short jobs); the shards together are the whole step
             i, n = ctx.shard
             files = []
