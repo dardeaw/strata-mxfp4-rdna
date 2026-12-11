@@ -159,7 +159,11 @@ strata update --check
 ```
 
 Stop active models before `strata update`. Very old Terminals require rerunning the installer; see
-[updating](INSTALL.md#updating). Show credentials only to the intended user; redact them from shared logs and reports.
+[updating](INSTALL.md#updating).
+
+Deploying a tagged release to the production host uses the host-local
+`deploy-prod.sh` (see [AGENT_CLIENTS.md](AGENT_CLIENTS.md) › Deploying a
+release); never edit the production checkout in place. Show credentials only to the intended user; redact them from shared logs and reports.
 
 ## 8. Source-only and unsupported setups
 

@@ -191,6 +191,19 @@ loop keeps getting fresh warnings:
 | `reasoning_effort` mapping for your thinking UI | `repetition_penalty`, `penalty_last_n` |
 | `tools`, `tool_choice` as needed | `max_tokens` beyond what your UX requires |
 
+## Deploying a release (operators)
+
+1. Merge to `main` and tag `vX.Y.Z` (see CHANGELOG.md for the format).
+2. On the production host, run the host-local deploy script —
+   deliberately not in this repo, since it contains host paths:
+   `~/strata-prod-config/deploy-prod.sh --help` first, then
+   `deploy-prod.sh --tag vX.Y.Z --yes`. It builds the engine only when
+   `engine/` changed, flips a versioned binary symlink
+   (`~/strata-prod-bin/current`), checks out the tag, restarts the
+   service, and verifies (models endpoint, sanity chat, dedup smoke).
+   `--status` shows what is deployed; `--rollback` flips back.
+3. Never edit the production checkout in place: commit, tag, deploy.
+
 ## Troubleshooting loops
 
 1. **Check for pinned sampling in the client.** A model entry or agent
