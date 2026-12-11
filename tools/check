@@ -328,7 +328,7 @@ def step_pytest(name, targets, extra=(), need_node=False, cwd=None):
             r.seconds += secs
             return rc, parse_junit(junit, r)
 
-        if name == "py-tools":
+        if name == "py-tools" and WIN:   # Windows only: the ~360 s single-process death is a Windows-runner phenomenon; elsewhere one process is faster (macOS chunked exceeded its runner limit)
             # Fork CI: a single pytest process over the whole tools/ tree dies on the Windows runner at
             # ~360 s (exit 6, no junit, no traceback) whatever test it is on then, while the same suite
             # completes on Linux. Running in file chunks keeps every process well under that and, if a
