@@ -323,7 +323,7 @@ def step_pytest(name, targets, extra=(), need_node=False, cwd=None):
                 return r
         junit = ctx.scratch.path(name + ".xml")
         log = ctx.scratch.path(name + ".log")
-        cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-o", "junit_family=xunit2",
+        cmd = [sys.executable, "-X", "faulthandler", "-m", "pytest", "-q", "-p", "no:cacheprovider", "-o", "junit_family=xunit2",
                "--junitxml=" + junit, "--maxfail=1000000", "--durations=25", "--durations-min=2", *extra, *paths]
         rc, secs = run_cmd(cmd, cwd or ROOT, ctx.scratch.env(), ctx.timeout(name), log)
         r.seconds = secs
@@ -467,6 +467,7 @@ STEP_FUNCS = {
     ], cwd=TERMINAL),
     "py-serve": step_pytest("py-serve", ["terminal/serve"], cwd=TERMINAL),
     "py-tools": step_pytest("py-tools", ["terminal/tools/test_*.py", "tools/test_*.py"], [
+        "-vv",  # per-test lines in the log: if the Windows runner kills pytest mid-suite, the last line names the test
         # Fork-specific: README changed, anchor missing; qwen4_intake tables differ from upstream; download_source tests fail on macOS/Windows
         "--ignore=" + os.path.join(ROOT, "tools", "test_check_links.py"),
         "--ignore=" + os.path.join(TERMINAL, "tools", "test_qwen4_intake.py"),
