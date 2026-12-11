@@ -1,5 +1,51 @@
 # Changelog
 
+## v0.7.2 — Repeated-History Dedup & MAX_T=32 Source Preservation — 2026-12-11
+
+Release [`v0.7.2`](https://github.com/dardeaw/strata-mxfp4-rdna/releases/tag/v0.7.2).
+Source: `main` at `8a2c51a43` plus this changelog commit; serve-layer dedup
+running in production on RX 9070 (gfx1201, Nobara) via
+`strata-qwen4-35b.service` (drop-in `zz-h23.conf`, exp-adapt-v2.json).
+Engine binary unchanged (sealed `bin-p1b-base`); its MAX_T=32 patches are
+now in-tree (below), so the sealed binary is reproducible from this tag.
+
+### Changes since v0.7.1
+- `bb9d33bf4` **feat(serve)**: repeated-history washing in `encode_prompt`
+  (`serve/history_dedup.py`, toggle `STRATA_DEDUP_REPEATED_HISTORY=0`):
+  consecutive identical tool call+result units — and verbatim two-step
+  A-B-A-B cycles — collapse to the first occurrence plus a count note,
+  breaking cross-turn repetition loops that sampling penalties cannot reach
+  (presence penalty only counts tokens generated in the current reply).
+  Signatures ignore per-call ids, argument key order, `description`
+  labels, and trailing whitespace; system/developer turns and image
+  messages never collapse, and a run reaching the end of the history keeps
+  its last unit/cycle. Measured on the production service: a 100-repeat
+  looping history drops from 5386 to 269 prompt tokens, while a legitimate
+  polling history with changing results is untouched (457 = 457).
+- `77b041da0` **feat(engine)**: `STRATA_WINDOW_MAX_T=32` is now a supported
+  verify-window size (validation in `window_limits.hpp` / CMake, 32-wide
+  kernels in `iq_kernels.cu` / `verify_kernels.cu`). These are the sealed
+  production (`stable-c4-146-every8`) capability patches, preserved into
+  the tree from the kvpool build checkout where they previously existed
+  only as uncommitted changes.
+- `d5b65af79` **test(serve)**: adversarial dedup coverage (false-positive
+  guards, scale run, render-level pairing check) in
+  `serve/test_history_dedup.py`.
+- `8a2c51a43` **docs**: `docs/AGENT_CLIENTS.md` — configuring agent clients
+  (OpenCode/DSH/generic): thinking controls, model-card sampling presets,
+  repeated-history washing, and loop-safe settings; linked from README and
+  `docs/AI_SETUP.md` §6.
+- CI/test fixes merged since v0.7.1 (range `8fcb9c127`..`d296edf00` on main).
+
+### Deployment note
+- `main` is now the fork's default and only production branch. The former
+  default `mxfp4-rdna` (v0.6.0 line, carrying the gfx11 commits) is archived
+  at `archive/mxfp4-rdna-v0.6`; nothing is deleted.
+- Production on the RX 9070 host runs this tag from the single
+  `strata-q4lite-rdna` checkout; rollback is checkout of the previous tag
+  plus a service restart. Engine binary is unchanged by this release.
+
+
 ## v0.7.1 — Serve Reasoning Metadata & Qwen4 Effort Remap — 2026-12-10
 
 Release [`v0.7.1`](https://github.com/dardeaw/strata-mxfp4-rdna/releases/tag/v0.7.1).
