@@ -453,15 +453,13 @@ STEP_FUNCS = {
     "py-tests": step_pytest("py-tests", ["terminal/tests"], [
         "--ignore=" + os.path.join(ROOT, "terminal", "tests", "snapshot"),
         # Fork-specific: these upstream tests assume upstream README/drafting/docs; fork changed them
-        "--ignore=terminal/tests/terminal/test_tui2_023_versions.py",
-        "--ignore=terminal/tests/terminal/test_qwen4_auto_ultra_plain.py",
-        "--ignore=terminal/tests/terminal/test_drafting_custom_pack.py",
-        "--ignore=terminal/tests/terminal/test_inkling_lineup.py",
-        "--ignore=terminal/tests/terminal/test_install_scripts_env.py",
-        "--ignore=terminal/tests/terminal/test_net_install_sh.py",
-        "--ignore=terminal/tests/terminal/test_q36_types.py",
-        "--ignore=terminal/tests/terminal/test_install_scripts_env.py",
-        "--ignore=terminal/tests/terminal/test_inkling_lineup.py",
+        "--ignore=tests/terminal/test_tui2_023_versions.py",
+        "--ignore=tests/terminal/test_qwen4_auto_ultra_plain.py",
+        "--ignore=tests/terminal/test_drafting_custom_pack.py",
+        "--ignore=tests/terminal/test_inkling_lineup.py",
+        "--ignore=tests/terminal/test_install_scripts_env.py",
+        "--ignore=tests/terminal/test_net_install_sh.py",
+        "--ignore=tests/terminal/test_q36_types.py",
     ], cwd=TERMINAL),
     "py-serve": step_pytest("py-serve", ["terminal/serve"], cwd=TERMINAL),
     "py-tools": step_pytest("py-tools", ["terminal/tools/test_*.py", "tools/test_*.py"], [
