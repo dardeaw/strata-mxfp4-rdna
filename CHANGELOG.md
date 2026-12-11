@@ -1,5 +1,57 @@
 # Changelog
 
+## v0.7.3 — Batch Slots Go Elastic (STRATA_BATCH_KV_GROW) — 2026-12-12
+
+Release [`v0.7.3`](https://github.com/dardeaw/strata-mxfp4-rdna/releases/tag/v0.7.3).
+Source: `main` on top of v0.7.2 (repeated-history dedup and MAX_T=32 preserved).
+Engine change is opt-in (`STRATA_BATCH_KV_GROW=1`, default off = bit-identical
+pre-allocation); production on RX 9070 (gfx1201) runs it with the switch on.
+
+### The regression this fixes
+At `--max-context 262144` with `--batch 4`, each slot session pre-allocated its
+full K/V (1.85 GiB): 7.41 GiB of the 16 GB card went to four slot K/Vs written
+for contexts the requests never reach, leaving the expert cache 352 slots
+(0.55 GiB) and routed shares of VRAM 7% / PCIe 52% / CPU 41%. The v0.7.0 sealed
+numbers (c4 prose ~150 tok/s, ~23 ms/window, 97%+ cache share) were measured
+at 64K context (4,492 slots); at 262K the same binary measured c4 prose
+~107 tok/s. Three-way A/B on one config (sealed v0.7.1 binary vs v0.7.2 binary
+vs a from-source rebuild) showed the binaries within noise of each other: the
+loss was the context-size/VRAM split, not the v0.7.2 engine changes.
+
+### Changes
+- **feat(engine)**: `--kv-grow` now also applies to `--batch` on one GPU when
+  `STRATA_BATCH_KV_GROW=1` (was hard-refused with batch: `o.batch == 0`).
+  Slot sessions carve their init cells only, pool growth happens per slot
+  before admission copies and before any window past the mapped cells
+  (`kvg_ensure_pools` / `slot_kv_grow_to`), and slot QSA states borrow the
+  main session RoPE table (`session_bytes_elastic` / `session_init_elastic`).
+  Expert-cache giving/trimming is shared with the main session; trim only
+  ever shrinks main-session pools. Default off keeps the previous
+  pre-allocation path byte-identical.
+- **fix(engine)**: `session_init_elastic` releases slot-owned RoPE copies
+  before re-pointing (no leak, no double-free; the release only unregisters).
+- Production config: `STRATA_BATCH_KV_GROW=1` added; context stays 262144.
+
+### Measured on RX 9070 (fresh restart per arm, interleaved arms)
+| arm | c4 prose | c4 struct | c1 prose | expert slots |
+|---|---|---|---|---|
+| v0.7.3, switch off (default) | 105–109 | 104–112 | 73–74 | 352 |
+| v0.7.3, `STRATA_BATCH_KV_GROW=1` | 133–141 | 130–134 | 90–94 | 4,332 |
+
+At 262144 context with the switch on: batch windows ~26.7 ms (4.2 rows) /
+~41.6 ms (6.2 rows), routed VRAM 90–94% / PCIe 3–5% / CPU 3–5%, c1 struct
+~129 tok/s — the sealed-build operating point, at the full context.
+Prefill (16K tokens, `STRATA_PREFILL_TIMING=1`): 4,690 tok/s.
+Wave 0 cost tables: `~/wave0_20261212/` on the production host (not in-tree).
+
+### Deployment note
+- Binary `strata-v0.7.3-bkvg` (md5 `b084b05dcae528491d789a513681c1c3`) built
+  from this tag in `build-hip/` (`-DSTRATA_GEOMETRY=q4_lite`, gfx1201,
+  `STRATA_WINDOW_MAX_T=auto`); `strata-prod-bin/current` points at it.
+  Rollback: point `current` back at `strata-v0.7.2` and restart the unit
+  (the v0.7.3 binary ignores the switch when unset).
+
+
 ## v0.7.2 — Repeated-History Dedup & MAX_T=32 Source Preservation — 2026-12-11
 
 Release [`v0.7.2`](https://github.com/dardeaw/strata-mxfp4-rdna/releases/tag/v0.7.2).

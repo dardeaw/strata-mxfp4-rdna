@@ -127,3 +127,13 @@ node_modules/
 
 # scratch folder of local audit scripts (never committed)
 _tmp_audit/
+
+# Fork production-host local files: never commit these. Run configs carry the
+# local api_key and absolute host paths; deploy tooling/state and editor/backup
+# files are host-local by design (see AGENTS.md "Production deployment").
+/exp-*.json
+/exp-*.json.bak-*
+*.bak-*
+/deploy-prod.sh
+deployed.json
+.rocprofv3/

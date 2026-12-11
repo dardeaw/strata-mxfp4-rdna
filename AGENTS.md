@@ -102,3 +102,19 @@ follow it whether a person or an agent writes the text. The short version:
   [docs/COMMUNITY_BENCHMARKS.md](docs/COMMUNITY_BENCHMARKS.md), compare against a same-day run of the build you are
   testing, and say what you did not test.
 - Open test requests and the hardware that is wanted are listed in [docs/TEST_REQUESTS.md](docs/TEST_REQUESTS.md).
+
+## Production deployment (this fork, RX 9070 host)
+
+- `main` is the only production branch; releases are annotated tags `vX.Y.Z`
+  (see CHANGELOG.md). The former default branch is archived at
+  `archive/mxfp4-rdna-v0.6`.
+- Never edit the production checkout in place. Flow: commit -> merge to
+  `main` -> tag -> deploy with the host-local script
+  `~/strata-prod-config/deploy-prod.sh` (deliberately not in this repo;
+  run it with `--help` first, `--status` shows what is deployed,
+  `--rollback` flips back).
+- Machine-specific run configs live outside the repo
+  (`~/strata-prod-config/`); the engine binary is selected by the
+  `~/strata-prod-bin/current` symlink.
+- Client-facing settings (sampling presets, thinking, repeated-history
+  washing): docs/AGENT_CLIENTS.md.

@@ -97,6 +97,13 @@ struct SessionState {
 /// a candidate range before anything is allocated, which is how the layer-split search prices a placement.
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo = 0,
                        int64_t layer_hi = -1);
+/// STRATA_BATCH_KV_GROW=1: an elastic slot session.  Sizing is session_bytes with the elastic globals on
+/// (the QSA pools leave the arena); init carves via session_init then re-points every QSA state's RoPE
+/// tables at share_rope (the geometry-identical table the main session built), releasing the slot copies.
+uint64_t session_bytes_elastic(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo = 0,
+                               int64_t layer_hi = -1);
+uint64_t session_init_elastic(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
+                              int64_t layer_lo, int64_t layer_hi, const QsaState* share_rope);
 /// Carves `base` (DEVICE memory) into `s`.  Returns the bytes used.  Same range convention as `session_bytes`.
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
                       int64_t layer_lo = 0, int64_t layer_hi = -1);

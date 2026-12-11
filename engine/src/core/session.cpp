@@ -79,6 +79,31 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     return align_up(n, SESSION_STATE_ALIGN) + 4096;
 }
 
+
+// ---- STRATA_BATCH_KV_GROW=1: elastic slot sessions (see session.hpp).  With the elastic globals on,
+// qsa_state_bytes already excludes the K/V pools (they live in VMM ranges), so the arena carve is the
+// non-pool remainder and session_bytes sizes it with no second code path to drift from.  The RoPE tables
+// are the one remaining per-session full-context allocation: session_init_elastic re-points every QSA
+// state at the borrowed table and releases the slot copies it built.
+uint64_t session_bytes_elastic(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo, int64_t layer_hi) {
+    return session_bytes(g, max_cells, k, layer_lo, layer_hi);
+}
+
+uint64_t session_init_elastic(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
+                              int64_t layer_lo, int64_t layer_hi, const QsaState* share_rope) {
+    const uint64_t used = session_init(g, max_cells, k, base, s, layer_lo, layer_hi);
+    if (used == 0 || share_rope == nullptr) return used;
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+        QsaState& st = s.qsa_states[s.qsa_ord0 + j];
+        if (st.owns_rope) { strata::kernels::rope_table_release(st.cos_tab); st.owns_rope = false; }
+        st.cos_tab = share_rope->cos_tab;
+        st.sin_tab = share_rope->sin_tab;
+    }
+    return used;
+}
+
+
+// ---- STRATA_BATCH_KV_GROW=1: elastic slot sessions (see session.hpp).  With the elastic globals on,
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
                       int64_t layer_lo, int64_t layer_hi) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;

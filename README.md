@@ -61,6 +61,16 @@ cmake --build build-hip -j$(nproc) --target strata
 PYTHONPATH=terminal python3 -m serve.server --engine strata --config strata-q4lite-rdna.json --port 8081 --host 0.0.0.0
 ```
 
+## Deploying to production
+
+Releases are annotated tags on `main` (see CHANGELOG.md). The production
+host deploys a tag with its host-local `deploy-prod.sh` (kept outside this
+repo by design — run it with `--help` there): it builds the engine only
+when `engine/` changed, flips a versioned binary symlink, checks out the
+tag, restarts the service, and verifies. Rollback is one flag
+(`--rollback`). Client configuration for agent harnesses:
+[docs/AGENT_CLIENTS.md](docs/AGENT_CLIENTS.md).
+
 ## Agent clients
 
 Connecting an agent harness (OpenCode, DSH, Codex, or any OpenAI-/Anthropic-/

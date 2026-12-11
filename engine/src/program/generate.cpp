@@ -3788,6 +3788,7 @@ static bool g_deterministic = false;
 static int engine_main(int argc, char** argv) {   // main() is at the end of this file (#3431)
 #else
 int main(int argc, char** argv) {
+    std::vector<std::vector<int32_t>> slot_pools_init;  // STRATA_BATCH_KV_GROW=1: filled at slot carve, published into kvg
 #endif
     // **UNBUFFERED, BECAUSE THE INTERESTING OUTPUT IS THE OUTPUT BEFORE A CRASH.**  `stdout` redirected to a
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
@@ -8101,11 +8102,18 @@ int main(int argc, char** argv) {
             bool remote = false;
             for (const int r : o.expert_cache_remote) remote = remote || r > 0;
             const bool asked = ev != nullptr && ev[0] != '\0' ? ev[0] != '0' : o.kv_grow;
+            // STRATA_BATCH_KV_GROW=1 (opt-in): the batch slots' K/V is elastic too - each slot grows its own
+            // pools before admission and before windows past its mapped cells, so the slots carve only their
+            // init cells and the expert cache keeps the VRAM.  Default off: slots pre-allocate as before.
+            static const bool batch_kv_grow = [] {
+                const char* v = std::getenv("STRATA_BATCH_KV_GROW");
+                return v != nullptr && v[0] != '\0' && v[0] != '0';
+            }();
             const bool on = asked && !multi_gpu && o.kv_resident <= 0 &&
                             !o.expert_profile.empty() && !o.resident_cpu_experts && o.expert_cache != 0 && !remote &&
                             strata::core::vmm_available() &&
                             // the batch slots carve their own K/V and --vram-elastic's cache is not one VMM range
-                            o.batch == 0 && !o.vram_elastic && o.peer_device < 0;
+                            (o.batch == 0 || batch_kv_grow) && !o.vram_elastic && o.peer_device < 0;
             if (asked && !on)
                 std::fprintf(stderr, "strata generate: --kv-grow is off (one GPU, a profile, the whole K/V in VRAM, "
                                      "every expert in RAM, no --batch, --vram-elastic or --peer-device)\n");
@@ -8445,17 +8453,33 @@ int main(int argc, char** argv) {
             }
         }
         uint64_t bytes0 = 0;
+        // STRATA_BATCH_KV_GROW=1: on one GPU with the elastic K/V on, the slot sessions are elastic too and
+        // borrow the main session primary RoPE table, so each carved only its init cells (grown per admission)
+        // instead of the full --max-context.  Off (default): the pre-allocation above, byte-identical.
+        const bool slot_kv_grow = [] {
+            const char* v = std::getenv("STRATA_BATCH_KV_GROW");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
+        }() && strata::core::qsa_kv_elastic() && o.batch > 0 && !multi_gpu && bslot_ss.size() == 1;
+        const strata::core::QsaState* slot_rope_share = nullptr;
+        if (slot_kv_grow && ss.qsa_states != nullptr && ss.qsa_alloc > 0)
+            slot_rope_share = &ss.qsa_states[ss.qsa_primary()];
         for (size_t k = 0; k < bslot_ss.size(); ++k) {
             const int dev = k == 0 ? 0 : stages[k - 1]->dev;
             const int64_t lo = k == 0 ? 0 : stages[k - 1]->lb;
             const int64_t hi = k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le;
             const strata::core::OnDevice on_k(dev);
-            const uint64_t bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi);
+            const uint64_t bytes = slot_kv_grow
+                ? strata::core::session_bytes_elastic(g, o.max_context, K, lo, hi)
+                : strata::core::session_bytes(g, o.max_context, K, lo, hi);
             if (k == 0) bytes0 = bytes;
             for (int b = 0; b < fit; ++b) {
                 auto u = std::make_unique<strata::core::SessionState>();
                 void* buf = nullptr;
-                if (cudaMalloc(&buf, bytes) != cudaSuccess || strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi) == 0) {
+                const bool init_ok = cudaMalloc(&buf, bytes) == cudaSuccess &&
+                    (slot_kv_grow
+                         ? strata::core::session_init_elastic(g, o.max_context, K, buf, *u, lo, hi, slot_rope_share)
+                         : strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi)) != 0;
+                if (!init_ok) {
                     cudaGetLastError();
                     if (buf != nullptr) cudaFree(buf);
                     size_t fb = 0, tb = 0;
@@ -8480,8 +8504,26 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: WARNING: --batch is off: not two slot sessions fit (a smaller "
                                  "--max-context or KV streaming, --kv-resident, makes them smaller)\n");
             bslot_ss.clear();
+            slot_pools_init.clear();
             o.batch = 0;
         } else {
+            if (slot_kv_grow) {
+                // register each slot's pools (stage 0 sessions; single GPU) for per-admission growth
+                const int64_t base_pool = strata::core::qsa_kv_elastic_pool_count() -
+                    (int64_t) bslot_ss[0].size() * (ss.qsa_alloc > 0 ? ss.qsa_alloc : 0);
+                slot_pools_init.assign(bslot_ss[0].size(), {});
+                for (size_t b = 0; b < bslot_ss[0].size(); ++b) {
+                    strata::core::SessionState& sslot = *bslot_ss[0][b];
+                    for (int64_t j = 0; j < sslot.qsa_alloc; ++j) {
+                        const int32_t pi = sslot.qsa_states[sslot.qsa_ord0 + j].kv_elastic;
+                        if (pi >= 0) slot_pools_init[b].push_back(pi);
+                    }
+                    (void) base_pool;
+                }
+                std::fprintf(stderr, "strata generate: STRATA_BATCH_KV_GROW=1: %zu slot sessions elastic "
+                                     "(%lld main pools; slots grow their own K/V before admission)\n",
+                             slot_pools_init.size(), (long long) strata::core::qsa_kv_elastic_pool_count());
+            }
             const int n = slots_in_windows(fit);   // (the slots that fit are held to kVerifyMaxT rows per group too)
             if (n < fit) {
                 std::fprintf(stderr, "strata generate: WARNING: --batch: %d slot sessions fit, and a batch window holds "
@@ -12007,10 +12049,14 @@ int main(int argc, char** argv) {
         int64_t top = 0, lo = 0;          // slots [lo, top) hold no expert; their whole chunks may be with the K/V
         int64_t floor = 128;              // the cache keeps at least these slots
         int64_t step = 8192;              // the K/V grows in whole steps of cells
-        int64_t cells = 0;                // what every K/V pool holds now
+        int64_t cells = 0;                // what the main session pools hold now
+        int64_t main_pools = 0;           // pools registered when the main session started (its QSA states)
+        // STRATA_BATCH_KV_GROW=1: per-slot pool indices (batch slot b -> its QSA states pools on stage 0).
+        std::vector<std::vector<int32_t>> slot_pools;
         std::vector<strata::core::VmmChunk> spare;   // out of the cache, not (yet) in the K/V
         int64_t grows = 0, trims = 0, fresh = 0, evicted = 0, refilled = 0;
     } kvg;
+    kvg.slot_pools = std::move(slot_pools_init);  // STRATA_BATCH_KV_GROW=1: slot pools registered above
     // Pools made elastic at session init map only their first cells, so they grow whenever the session is elastic: a
     // cache that cannot give slots (no VMM range, residency table or expert source, or a top at or under the floor)
     // only means the K/V grows from new VRAM (kv_grow_rules.hpp).  Before, such a start left the pools at their first
@@ -12023,6 +12069,14 @@ int main(int argc, char** argv) {
         kvg.from_cache = s.from_cache;
         if (!kvg.on) return;
         kvg.top = kvg.lo = top;
+        if (kvg.main_pools == 0) {
+            std::vector<char> is_slot((size_t) strata::core::qsa_kv_elastic_pool_count(), 0);
+            int64_t nslot = 0;
+            for (const auto& sp : kvg.slot_pools)
+                for (const int32_t pi : sp)
+                    if (pi >= 0 && (size_t) pi < is_slot.size() && !is_slot[(size_t) pi]) { is_slot[(size_t) pi] = 1; ++nslot; }
+            kvg.main_pools = strata::core::qsa_kv_elastic_pool_count() - nslot;
+        }
         kvg.cells = strata::core::qsa_kv_elastic_cells();
         if (const char* v = std::getenv("STRATA_KV_GROW_STEP"); v != nullptr && std::atoll(v) > 0) kvg.step = std::atoll(v);
         if (!kvg.from_cache) return;
@@ -12037,11 +12091,14 @@ int main(int argc, char** argv) {
     };
     // Room for `cells` cells (rounded up to a step).  `quiesce` must leave nothing running on the device and land
     // the adaptive tier's swaps (a swap in flight could still be writing a slot given up here).
-    auto kvg_ensure = [&](int64_t cells, const std::function<void()>& quiesce) -> bool {
-        if (!kvg.on || cells <= kvg.cells) return true;
+    auto kvg_ensure_pools = [&](int64_t cells, const std::function<void()>& quiesce,
+                                const std::vector<int32_t>& pools) -> bool {
+        if (!kvg.on || pools.empty()) return true;
+        const int64_t cur = strata::core::qsa_kv_elastic_cells_of(pools);
+        if (cells <= cur) return true;
         const int64_t target = strata::core::kv_grow_target(cells, kvg.step, o.max_context);
-        const int64_t need = strata::core::qsa_kv_elastic_need(target);
-        if (need == 0) { kvg.cells = strata::core::qsa_kv_elastic_cells(); return true; }
+        const int64_t need = strata::core::qsa_kv_elastic_need_of(pools, target);
+        if (need == 0) return true;
         quiesce();
         int64_t gave = 0, moved = 0;
         // the expert cache gives the K/V slots only when kvg_start found it able to (kvg.from_cache); otherwise the
@@ -12130,18 +12187,18 @@ int main(int argc, char** argv) {
             kvg.spare.pop_back();
             return h;
         };
-        bool ok = strata::core::qsa_kv_elastic_grow(target, grow_take);
+        bool ok = strata::core::qsa_kv_elastic_grow_of(pools, target, grow_take);
         // STRATA_PARK_VRAM_MIB: the parked conversations' VRAM copies of their K/V give way to the K/V itself
         if (!ok && strata::core::conversation_park_vram_release_all() > 0) {
             (void) cudaGetLastError();
-            ok = strata::core::qsa_kv_elastic_grow(target, grow_take);
+            ok = strata::core::qsa_kv_elastic_grow_of(pools, target, grow_take);
         }
         kvg.fresh += fresh;
-        kvg.cells = strata::core::qsa_kv_elastic_cells();
+        kvg.cells = strata::core::qsa_kv_elastic_cells_of(pools);
         ++kvg.grows;
-        std::fprintf(stderr, "strata: K/V grown to %lld cells (%.2f GiB); the expert cache gave %lld slots for it, "
+        std::fprintf(stderr, "strata: K/V grown to %lld cells (%lld pools); the expert cache gave %lld slots for it, "
                              "%lld hotter experts moved to colder ones' slots (%lld of %lld slots hold experts)%s\n",
-                     (long long) kvg.cells, (double) strata::core::qsa_kv_elastic_mapped_bytes() / 1073741824.0,
+                     (long long) kvg.cells, (long long) pools.size(),
                      (long long) gave, (long long) moved, (long long) (kvg.lo + (xcache.slots() - kvg.top)),
                      (long long) xcache.slots(),
                      fresh > 0 ? " - and new VRAM, the cache being at its floor" : "");
@@ -12149,6 +12206,17 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata: the K/V could not grow to %lld cells (%s)\n", (long long) target,
                          cudaGetErrorString(cudaGetLastError()));
         return ok;
+    };
+    // The main session path: every pool (the historical behavior, bit-identical when no slot pools exist).
+    auto kvg_ensure = [&](int64_t cells, const std::function<void()>& quiesce) -> bool {
+        if (!kvg.on) return true;
+        std::vector<int32_t> all;
+        const int64_t npools = strata::core::qsa_kv_elastic_pool_count();
+        all.reserve((size_t) npools);
+        for (int64_t i = 0; i < npools; ++i) all.push_back((int32_t) i);
+        // fast path preserved: nothing to do when already covered (the core re-checks, this only skips the alloc)
+        if (cells <= kvg.cells && (int64_t) all.size() == kvg.main_pools) return true;
+        return kvg_ensure_pools(cells, quiesce, all);
     };
     // A request that needs far fewer cells than the K/V holds gives the rest back: the slots refill with the
     // profile's hottest experts the GPU does not hold.  Run on a quiet device (as kvg_ensure's `quiesce`).
@@ -12160,7 +12228,18 @@ int main(int argc, char** argv) {
         const int64_t want = std::max<int64_t>(cells, hold);
         const int64_t target = std::max<int64_t>(kvg.step, (want + kvg.step - 1) / kvg.step * kvg.step);
         if (kvg.cells < target + 2 * kvg.step || kvg.lo >= kvg.top) return true;
-        strata::core::qsa_kv_elastic_shrink(target, [&](strata::core::VmmChunk h) { kvg.spare.push_back(h); });
+        if (!kvg.slot_pools.empty()) {
+            std::vector<char> is_slot((size_t) strata::core::qsa_kv_elastic_pool_count(), 0);
+            for (const auto& sp : kvg.slot_pools)
+                for (const int32_t pi : sp)
+                    if (pi >= 0 && (size_t) pi < is_slot.size()) is_slot[(size_t) pi] = 1;
+            for (int64_t pi = 0; pi < (int64_t) is_slot.size(); ++pi)
+                if (!is_slot[(size_t) pi])
+                    strata::core::qsa_kv_elastic_shrink_pool((int32_t) pi, target,
+                    [&](strata::core::VmmChunk h) { kvg.spare.push_back(h); });
+        } else {
+            strata::core::qsa_kv_elastic_shrink(target, [&](strata::core::VmmChunk h) { kvg.spare.push_back(h); });
+        }
         kvg.cells = strata::core::qsa_kv_elastic_cells();
         strata::core::VmmRange& r = *xcache.vmm_range();
         const uint64_t G = strata::core::vmm_granularity();
@@ -17842,6 +17921,15 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: conversation cache: allocation failed; skip parking slot %d\n", b);
             }
         };
+        // STRATA_BATCH_KV_GROW=1: map slot b pools to cells before its K/V is written/read.  Quiet-device
+        // contract of kvg_ensure_pools (quiesce first); false leaves the slot unusable for this request.
+        auto slot_kv_grow_to = [&](int b, int64_t cells) -> bool {
+            if (b < 0 || (size_t) b >= kvg.slot_pools.size() || kvg.slot_pools[(size_t) b].empty()) return true;
+            const int64_t cur = strata::core::qsa_kv_elastic_cells_of(kvg.slot_pools[(size_t) b]);
+            if (cells <= cur) return true;
+            adapt_quiesce();
+            return kvg_ensure_pools(cells, [] {}, kvg.slot_pools[(size_t) b]);
+        };
         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
         // so it keeps the conversation it holds
         auto batch_step = [&]() -> bool {
@@ -17971,6 +18059,16 @@ int main(int argc, char** argv) {
             }
             if (batch_mtp && A > 0) next_slot = ((size_t) active[A - 1] + 1) % bs.size();
             if (S == 0) return true;
+            // STRATA_BATCH_KV_GROW=1: every active slot reaches its window end (usually already mapped).
+            for (int a = 0; a < A; ++a) {
+                const int b = active[a];
+                const int64_t need_cells = pos[first[a]] + nrow[a] + 64;
+                if (!slot_kv_grow_to(b, need_cells)) {
+                    std::printf("ERR batch slot %d K/V cannot grow to %lld cells\n", b, (long long) need_cells);
+                    std::fflush(stdout);
+                    return false;
+                }
+            }
             const bool was_busy = strata::core::progress().busy.load();
             strata::core::progress().busy.store(true);
             drive.d.layers = 0;
@@ -24558,6 +24656,11 @@ int main(int argc, char** argv) {
                             (int64_t) live.size() == p;
                 const auto tc0 = Clock::now();
                 if (cont) park_slot(admit_slot);   // the conversation the slot holds, before this one overwrites it
+                if (cont && !slot_kv_grow_to(admit_slot, (int64_t) live.size() + 256)) {
+                    std::fprintf(stderr, "strata serve: batch admission failed: slot K/V cannot grow\n");
+                    bs[(size_t) admit_slot].cached = false;
+                    cont = false;
+                }
                 if (cont && !copy_to_slot(admit_slot, live, err)) {
                     std::fprintf(stderr, "strata serve: batch admission failed: %s\n", err.c_str());
                     bs[(size_t) admit_slot].cached = false;   // its sessions may be half written
