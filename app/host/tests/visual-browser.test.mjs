@@ -66,6 +66,12 @@ test('shouldUseVisualBrowser detects search, URL browsing, and visual HTML desig
 });
 
 test('headless CDP visual browser opens staged HTML, snapshots @eN refs, glides cursor, clicks, and audits contrast/overflow', async (t) => {
+  // Chrome's auto-updater on GitHub macOS runners hijacks Page.navigate and makes it time out (~82s);
+  // this real-browser E2E cannot run reliably there. Skip on darwin; Linux/Windows keep running it.
+  if (process.platform === 'darwin') {
+    t.skip('Chrome auto-updater on macOS CI runners hijacks Page.navigate (times out)');
+    return;
+  }
   const probe = findBrowser();
   if (!probe.found) {
     t.skip('No Chrome/Edge/Chromium installed on test host');
