@@ -185,6 +185,19 @@ class CollapseTest(unittest.TestCase):
         history_dedup.collapse(messages)
         self.assertEqual(messages, snapshot)
 
+    def test_rendered_prompt_keeps_one_intact_pair(self):
+        from serve.frontend import ChatTemplate
+        template = ChatTemplate(Path(__file__).resolve().parent / "chat_template.jinja")
+        messages = [msg("user", "task")]
+        for i in (1, 2, 3):
+            messages += pair(f"c{i}", "echo hi", "hi")
+        messages.append(msg("user", "next"))
+        kept = history_dedup.collapse(messages)
+        rendered = template.render(kept, tools=None, enable_thinking=False)
+        self.assertEqual(rendered.count("<tool_call>"), 1)
+        self.assertEqual(rendered.count("<tool_response>"), 1)
+        self.assertIn("2 more time", rendered)
+
     def test_disabled_by_env(self):
         messages = [msg("user", "a")] + pair("c1", "echo hi", "hi") + pair("c2", "echo hi", "hi")
         with mock.patch.dict(os.environ, {"STRATA_DEDUP_REPEATED_HISTORY": "0"}):
