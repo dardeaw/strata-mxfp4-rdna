@@ -312,7 +312,7 @@ def step_pytest(name, targets, extra=(), need_node=False, cwd=None):
                 else:
                     files.append(pth)
             skip_dirs = [os.path.normpath(x[len("--ignore="):]) for x in extra if x.startswith("--ignore=")]
-            files = sorted({f for f in files if not any(os.path.normpath(f).startswith(d + os.sep) for d in skip_dirs)})
+            files = sorted({f for f in files if not any(os.path.normpath(f) == d or os.path.normpath(f).startswith(d + os.sep) for d in skip_dirs)})
             paths = files[i - 1::n]
             r.reason = "shard %d/%d: %d of %d test files" % (i, n, len(paths), len(files))
             if not paths:
