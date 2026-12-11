@@ -60,3 +60,11 @@ cmake --build build-hip -j$(nproc) --target strata
 
 PYTHONPATH=terminal python3 -m serve.server --engine strata --config strata-q4lite-rdna.json --port 8081 --host 0.0.0.0
 ```
+
+## Agent clients
+
+Connecting an agent harness (OpenCode, DSH, Codex, or any OpenAI-/Anthropic-/
+Responses-compatible client)? See [Configuring Agent Clients](docs/AGENT_CLIENTS.md):
+endpoint and auth, thinking controls, model-card sampling presets, repeated-history
+washing, and copy-paste client configurations that avoid the settings that make
+non-thinking models loop.
