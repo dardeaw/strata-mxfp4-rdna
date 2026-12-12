@@ -466,7 +466,17 @@ try:
 except ValueError:
     ADMIT_SHORT_FIRST = 0
 ADMIT_MAX_WAIT_S = _timeout_env("STRATA_ADMIT_MAX_WAIT_S", 30.0) or 0.0
-
+# mbufo-style fair admission (opt-in STRATA_ADMIT_FAIR=1): per-client round-robin over the control-line
+# queue - the client whose oldest waiting request is oldest goes first, and a served client returns to
+# the back of the rotation, so one client flooding the queue cannot starve the others (mbufo's
+# AdmissionQueue client buckets). STRATA_ADMIT_MAX_WAITING caps the queue: beyond it a new request is
+# refused at once (QueueWaitExpired -> 503), never queued without bound.
+ADMIT_FAIR = (os.environ.get("STRATA_ADMIT_FAIR") or "").strip() == "1"
+try:
+    ADMIT_MAX_WAITING = max(0, int(os.environ.get("STRATA_ADMIT_MAX_WAITING") or 0))
+except ValueError:
+    ADMIT_MAX_WAITING = 0
+print(f"[strata] ADMIT_FAIR={ADMIT_FAIR} ADMIT_MAX_WAITING={ADMIT_MAX_WAITING} (STRATA_ADMIT_FAIR env)", flush=True)
 
 VISION_READY_S = _timeout_env("STRATA_VISION_READY_S", 300.0)
 VISION_ENCODE_S = _timeout_env("STRATA_VISION_ENCODE_S", 300.0)
@@ -1144,6 +1154,7 @@ class StrataEngine:
             self.admitting = 0                          # #1603: ... and those that gave the lines back to wait for a slot
             self.par_counters = {"queued": 0, "queue_wait_s": 0.0}
             self.wait_lens: list[list[int]] = []        # ... their prompt lengths (a long read gives way to short ones)
+            self.slot_waiters: list[list] = []          # STRATA_ADMIT_FAIR: [client, arrival, cancel] waiting for a free slot
             self.arrivals = collections.deque(maxlen=64)   # monotonic times of the last requests that came for the control lines (STRATA_COALESCE_*)
             self.ctl_epoch = 0                          # how often the control lines were taken
             self.ctl = threading.Lock()                 # one admission or solo request on the control lines at a time
@@ -2057,8 +2068,10 @@ class StrataEngine:
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
         `after_epoch`: a request whose read gave way lets the requests waiting then go first.
         `new`: the request's first admission (STRATA_ADMIT_SHORT_FIRST orders only these)."""
-        entry = [plen, time.monotonic(), new, prompt, cancel]           # (length, arrival, ordered: STRATA_ADMIT_SHORT_FIRST; the prompt and request, for STRATA_COALESCE_PREFILL)
+        entry = [plen, time.monotonic(), new, prompt, cancel, getattr(cancel, "_strata_client", None) or "anonymous"]  # (+ client, for STRATA_ADMIT_FAIR)
         with self.slot_cv:
+            if ADMIT_MAX_WAITING > 0 and self.waiting >= ADMIT_MAX_WAITING:
+                raise QueueWaitExpired(f"the inference queue is full ({ADMIT_MAX_WAITING} waiting); retry later")
             self.waiting += 1
             self.wait_lens.append(entry)
             self.arrivals.append(entry[1])
@@ -2075,11 +2088,13 @@ class StrataEngine:
                     raise EngineDied("the engine stopped while this request waited; it was not sent")
                 with self.slot_cv:
                     turn = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
-                    if turn and new and ADMIT_SHORT_FIRST > 0:
+                    if turn and new and (ADMIT_SHORT_FIRST > 0 or ADMIT_FAIR):
                         turn = self._admit_next() is entry
+                    if turn and new and self._due_waiting(entry):
+                        turn = False          # a continuation already decoding waits: it goes first (mbufo's due decoders)
                 left = deadline - time.monotonic() if deadline is not None else 0.5
                 if turn and left > 0 and self.ctl.acquire(timeout=min(0.5, left)):
-                    if new and ADMIT_SHORT_FIRST > 0:
+                    if new and (ADMIT_SHORT_FIRST > 0 or ADMIT_FAIR):
                         with self.slot_cv:              # a shorter one came while this one waited in acquire()
                             first = self._admit_next() is entry
                         if not first:
@@ -2100,8 +2115,10 @@ class StrataEngine:
                         # notification sent in between is gone.  Read it again under the lock and only wait when this
                         # request still has to.
                         eligible = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
-                        if eligible and new and ADMIT_SHORT_FIRST > 0:
+                        if eligible and new and (ADMIT_SHORT_FIRST > 0 or ADMIT_FAIR):
                             eligible = self._admit_next() is entry
+                        if eligible and new and self._due_waiting(entry):
+                            eligible = False
                         if not eligible or not self.alive():
                             self.slot_cv.wait(timeout=min(0.5, max(0, left)))
                 if cancel.is_set():
@@ -2115,9 +2132,11 @@ class StrataEngine:
                 self.waiting = max(0, self.waiting - 1)
                 if entry in self.wait_lens:
                     self.wait_lens.remove(entry)
-                if (previous_waiting > 1 and self.waiting <= 1) or (new and ADMIT_SHORT_FIRST > 0):
+                if (previous_waiting > 1 and self.waiting <= 1) or (new and (ADMIT_SHORT_FIRST > 0 or ADMIT_FAIR)):
                     # a waiter that leaves (cancelled, closed) can make another one the next in turn: tell it
                     self.slot_cv.notify_all()
+        if ADMIT_FAIR:
+            self._admit_last_client = entry[5] if len(entry) > 5 else "anonymous"
         with self.slot_cv:
             self.ctl_epoch += 1
             self.slot_cv.notify_all()
@@ -2178,17 +2197,63 @@ class StrataEngine:
             print(f"[strata] coalesce: {len(picked)} waiting prompt(s) ({total - len(lead_prompt)} tokens) read with this "
                   f"request's {len(lead_prompt)}", flush=True)
 
+    def _slot_claim_ok(self, client):
+        """STRATA_ADMIT_FAIR (the caller holds slot_cv): may `client` take a free slot now? Round-robin
+        over the slot-waiters' clients, starting after the last admitted client (same rotation as
+        _admit_next): only the leader client's waiters may claim; a leader with no waiter left is
+        skipped. Off (FAIR unset): whoever grabs pick_slot first, as before."""
+        if not ADMIT_FAIR or not self.slot_waiters:
+            return True
+        clients = []
+        for w in self.slot_waiters:
+            if w[0] not in clients:
+                clients.append(w[0])
+        if len(clients) == 1:
+            return client in clients
+        last = getattr(self, "_admit_last_client", None)
+        if last in clients:
+            leader = clients[(clients.index(last) + 1) % len(clients)]
+        else:
+            leader = clients[0]
+        return client == leader
+
+    def _due_waiting(self, mine):
+        """A continuation (new=False: a request already holding a slot, coming back for the control lines)
+        is waiting: mbufo's due decoders go before a fresh arrival, so a running stream is not kept
+        waiting behind a new prompt read."""
+        return any(len(e) > 2 and not e[2] and e is not mine for e in self.wait_lens)
+
     def _admit_next(self):
         """STRATA_ADMIT_SHORT_FIRST=<tokens> (the caller holds slot_cv): the new request that takes the control lines
         next - one whose prompt is at most that long (it reads little) before a longer one, in arrival order within
         each; a longer one that has waited STRATA_ADMIT_MAX_WAIT_S counts as short (it is never held back for good).
-        Off (unset or 0): whoever gets the lock first, as before.  Only the order changes, never what is read."""
+        Off (unset or 0): whoever gets the lock first, as before.  Only the order changes, never what is read.
+        STRATA_ADMIT_FAIR=1 (mbufo's client buckets): among the clients with a waiting new request, the one
+        whose oldest waiting request arrived first goes first; within a client the short-first rule applies.
+        A client with no waiting request is out of the rotation until it submits again."""
         now = time.monotonic()
         ordered = [e for e in self.wait_lens if len(e) > 2 and e[2]]
         if not ordered:
             return None
-        return min(ordered, key=lambda e: (0 if e[0] <= ADMIT_SHORT_FIRST or now - e[1] >= ADMIT_MAX_WAIT_S else 1,
-                                           e[1]))
+        def short_key(e):
+            return (0 if e[0] <= ADMIT_SHORT_FIRST or now - e[1] >= ADMIT_MAX_WAIT_S else 1, e[1])
+        if ADMIT_FAIR:
+            client_of = lambda e: e[5] if len(e) > 5 else "anonymous"
+            buckets = {}
+            for e in ordered:
+                buckets.setdefault(client_of(e), []).append(e)
+            if len(buckets) == 1:
+                return min(next(iter(buckets.values())), key=short_key)
+            # true round-robin: start after the last admitted client (kept across calls); if it left
+            # the queue, continue from the next client in first-arrival rotation order
+            rotation = sorted(buckets, key=lambda c: min(e[1] for e in buckets[c]))
+            last = getattr(self, "_admit_last_client", None)
+            if last in rotation:
+                nxt = rotation[(rotation.index(last) + 1) % len(rotation)]
+            else:
+                nxt = rotation[0]
+            return min(buckets[nxt], key=short_key)
+        return min(ordered, key=short_key)
 
     SOLO_AGAIN_MAX = 2      # how often a request left alone in a slot goes back to the solo path
     SOLO_AGAIN_MIN_LEFT = 32  # ... only with at least this many tokens still allowed (max_tokens)
@@ -2457,14 +2522,27 @@ class StrataEngine:
                         # that gave way (BYIELD) and needs them to go on, so waiting with them is a deadlock - long,
                         # long, short at 0.25 s steps under parallel: 2 (ENGINE_REVIEW finding 1, reproduced in 0.1.41).
                         pick_t0 = time.monotonic()      # (Inkling: how long a pass may wait for its own conversation's slot, see pick_slot)
+                        _sw = None
+                        if ADMIT_FAIR:
+                            _sw = [getattr(cancel, "_strata_client", None) or "anonymous", pick_t0, cancel]
+                            with self.slot_cv:
+                                self.slot_waiters.append(_sw)
                         while True:
                             deadline = getattr(cancel, "_strata_queue_deadline", None)
                             if deadline is not None and time.monotonic() >= deadline:
+                                if _sw is not None:
+                                    with self.slot_cv:
+                                        if _sw in self.slot_waiters:
+                                            self.slot_waiters.remove(_sw)
                                 raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                             patience = pick_t0 + self.OWN_SLOT_WAIT_S
                             with self.slot_cv:
                                 slot = self.pick_slot(prompt, patience_until=patience)
+                                if slot is not None and not self._slot_claim_ok(_sw[0] if _sw else "anonymous"):
+                                    slot = None       # STRATA_ADMIT_FAIR: another client's turn first
                                 if slot is not None:
+                                    if _sw is not None and _sw in self.slot_waiters:
+                                        self.slot_waiters.remove(_sw)
                                     self.slot_busy[slot] = True
                                     self.slot_claims.add(slot)
                                     if admit_wait:
@@ -2496,6 +2574,10 @@ class StrataEngine:
                                     wait_remaining = deadline - time.monotonic() if deadline is not None else 1.0
                                     self.slot_cv.wait(timeout=min(1.0, max(0, wait_remaining)))
                             if cancel.is_set():
+                                if _sw is not None:
+                                    with self.slot_cv:
+                                        if _sw in self.slot_waiters:
+                                            self.slot_waiters.remove(_sw)
                                 return
                             if not holding:
                                 ok = yield from self._take_control(cancel, len(prompt))
@@ -6581,6 +6663,14 @@ class Service:
         deadline = time.monotonic() + self.queue_timeout_s if self.queue_timeout_s is not None else None
         if deadline is not None:
             setattr(cancel, "_strata_queue_deadline", deadline)
+        # STRATA_ADMIT_FAIR: who is queueing (X-Client-Id header, else the source address; the tunnel
+        # forwards both) - per-client round-robin buckets in _admit_next
+        _cid = (self.headers.get("X-Client-Id") or "").strip()[:64] if hasattr(self, "headers") else ""
+        try:
+            _addr = self.client_address[0] if hasattr(self, "client_address") else ""
+        except Exception:
+            _addr = ""
+        setattr(cancel, "_strata_client", _cid or _addr or "anonymous")
         def queue_started():
             with self.status_lock:
                 row = self.terminal_requests.get(request_id)
