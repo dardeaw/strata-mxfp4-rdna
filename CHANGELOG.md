@@ -1,5 +1,53 @@
 # Changelog
 
+## v0.7.7 — Elastic K/V floor retry (250K stays a clean 400, engine stays up) — 2026-12-12
+
+Release [`v0.7.7`](https://github.com/dardeaw/strata-mxfp4-rdna/releases/tag/v0.7.7).
+Source: `main` on top of v0.7.6. One file changed (`engine/src/program/generate.cpp`),
+plus the README Results refresh below. Normal requests are bit-identical; the retry
+path only runs after a grow has already failed.
+
+### The failure (found by `bench_protocol.py` at 250K)
+On the 16 GB production host the 250K prefill cell failed: the elastic K/V
+grew expert-cache slots down to the cache floor (128 slots kept), then
+fresh-VRAM chunks, and still ran out ~17-32 chunks (34-64 MiB) short of
+253,952 cells. The engine exited and the server reported unloaded until
+restarted. The design intent - a request inside `--max-context` always
+fits, the cache simply holding fewer experts while it is live - was broken
+at the floor: the last 128 slots were never offered, and the grow's
+rounded-up target (whole 8192-cell steps) wasted the tail.
+
+### Changes
+- **fix(engine)**: `kvg_ensure_pools` now factors the slot give-up into
+  `evict_for_need(floor_limit, top_limit, safe_top, need_chunks)`. The
+  first attempt is unchanged (floor 128, loan-region top, need rounded to
+  the step target). If the grow still fails with the cache at its floor,
+  the request is retried once: the floor slots are given up too, the need
+  is recomputed against the cells already reached, and the grow targets
+  the exact request size (256-cell rounding) instead of re-asking for the
+  rounded-up step. The retry never unmaps a chunk a live slot still
+  shares (guarded sweep), so no prompt-path buffer can fault.
+- **docs**: README Results replaced with a fresh `bench_protocol.py` run
+  on the production configuration (262144 ctx, batch 4, v0.7.7 engine,
+  2026-12-12): prefill 3,247.5 tok/s @2K rising to 5,042.5 @128K, decode
+  96.6/132.1/110.2/138.5/108.4 tok/s (prose/fib/json/code/repeat), agent
+  suite 8/8. The 250K cell is documented as refused on this card.
+
+### Verified
+- Isolated 250K-token request against the patched build (production
+  config, cold start): still ~31 chunks (62 MiB) short - a hard capacity
+  limit of 16 GB with a 4,463-slot expert cache, not a code path. Lowering
+  `--vram-reserve-mib` to 512 grows the cache to 5,105 slots and does not
+  change the total, so the gap stays. The request now returns HTTP 400
+  (`the K/V cannot grow to this prompt: no VRAM is left`) and the engine
+  stays loaded - no restart, no `loaded: false` window.
+- `bench_protocol.py` full run on production (v0.7.7): prefill
+  3247.5/4771.1/5016.9/5368.0/5271.1/5362.6/5042.5 tok/s at
+  2K/4K/8K/16K/32K/64K/128K (same band as v0.7.6), decode
+  96.6/132.1/110.2/138.5/108.4 tok/s, agent 8/8 at 91.2-134.5 tok/s.
+  No regression; the 250K cell records the 400 above.
+- Production smoke after install: health ok, `loaded: true`, short
+  completion at 96.2 tok/s predicted.
 ## v0.7.6 — Native 1M Context Fix (trained length from GGUF) — 2026-12-12
 
 Release [`v0.7.6`](https://github.com/dardeaw/strata-mxfp4-rdna/releases/tag/v0.7.6).

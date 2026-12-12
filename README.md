@@ -22,24 +22,39 @@ Branch of `strata-mxfp4-rdna` (`qwen4-35b-a3b`) rebased onto upstream **Strata `
 
 ## Results — RX 9070 16 GB (`gfx1201`, Nobara Linux)
 
-Measured with `bench_protocol.py` (prefill ladder + decode scenarios, cold KV) on the production server (`--kv q4_0`, `--max-context 262144`, `--spec 7 --draft dflash2`, `STRATA_HC_Q8=1`, `STRATA_PF_FUSED=1`, `STRATA_PF_FUSED_MXFP4=1`, `STRATA_EXPDEC=1`, `STRATA_ADAPT_OVERLAP_RESIDENT=1`, `--adapt-async 1`, `STRATA_BATCH_KV_GROW=1`, `STRATA_ADMIT_FAIR=1`, `STRATA_BATCH_DF2=0`, VRAM at 1380 MHz):
+Measured with `bench_protocol.py` (prefill ladder + decode scenarios, cold KV) on the production server (`--kv q4_0`, `--kv-grow`, `--max-context 262144`, `--spec 7 --draft dflash2`, `STRATA_HC_Q8=1`, `STRATA_PF_FUSED=1`, `STRATA_PF_FUSED_MXFP4=1`, `STRATA_EXPDEC=1`, `STRATA_ADAPT_OVERLAP_RESIDENT=1`, `--adapt-async 1`, `STRATA_BATCH_KV_GROW=1`, `STRATA_ADMIT_FAIR=1`, `STRATA_BATCH_DF2=0`, `--vram-reserve-mib 1536`, VRAM at 1380 MHz), engine v0.7.7, 2026-12-12.
 
-| Prefill Length | Speed | Wall |
-|---:|---:|---:|
-| 2K | **3,155.1 tok/s** | 0.7 s |
-| 4K | **4,631.9 tok/s** | 0.9 s |
-| 8K | **4,831.8 tok/s** | 1.7 s |
-| 16K | **5,165.9 tok/s** | 3.2 s |
-| 32K | **5,070.4 tok/s** | 6.4 s |
-| 65K | **5,150.2 tok/s** | 12.6 s |
-| 131K | **4,943.3 tok/s** | 26.2 s |
+Prefill (cold KV, `timings.prompt_per_second`):
 
-| Decode Scenario | Speed |
-|---|---:|
-| `short` | **83.80 tok/s** |
-| `prose` | **89.10 tok/s** |
-| `code` | **120.60 tok/s** |
-| `json` | **111.10 tok/s** |
+| Length | Tokens | Speed | Wall |
+|---:|---:|---:|---:|
+| 2K | 2,044 | **3,247.5 tok/s** | 0.6 s |
+| 4K | 4,033 | **4,771.1 tok/s** | 0.9 s |
+| 8K | 8,172 | **5,016.9 tok/s** | 1.6 s |
+| 16K | 16,155 | **5,368.0 tok/s** | 3.0 s |
+| 32K | 32,250 | **5,271.1 tok/s** | 6.1 s |
+| 64K | 64,613 | **5,362.6 tok/s** | 12.1 s |
+| 128K | 129,149 | **5,042.5 tok/s** | 25.7 s |
+| 250K | — | refused (HTTP 400) | — |
+
+The 250K cell exceeds what fits in 16 GB alongside the expert cache: the
+elastic K/V grows by taking expert-cache slots (down to its floor) and then
+fresh VRAM, and still comes up ~31 chunks (about 62 MiB) short. The request
+is refused with HTTP 400 and the engine stays up; prompts up to 128K run at
+full speed.
+
+Decode (`timings.predicted_per_second`, DFlash2 acceptance in parentheses):
+
+| Scenario | Speed | Accept |
+|---|---:|---:|
+| `prose` | **96.6 tok/s** | 58.4% |
+| `fib` | **132.1 tok/s** | 63.6% |
+| `json` | **110.2 tok/s** | 61.8% |
+| `code` | **138.5 tok/s** | 65.5% |
+| `repeat` | **108.4 tok/s** | 63.2% |
+
+Agent tool-call suite (8 tasks, `bench_protocol.py`): 8/8 passed,
+91.2-134.5 tok/s.
 
 Concurrent decode (coding prompts, 384 tok/stream, aggregate tokens/s): c1 123.4, c2 124.0, c4 164.3, c8 166.5 — the ceiling is ~165 tok/s at 4+ streams; beyond `--batch 4` it is queueing, not parallelism.
 
