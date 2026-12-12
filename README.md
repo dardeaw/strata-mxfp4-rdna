@@ -22,24 +22,26 @@ Branch of `strata-mxfp4-rdna` (`qwen4-35b-a3b`) rebased onto upstream **Strata `
 
 ## Results — RX 9070 16 GB (`gfx1201`, Nobara Linux)
 
-Measured with `bench_qwen4.py qwen4-35b --quick` (`--kv q4_0`, `--max-context 131072`, `--spec 7 --draft dflash2`, `LimitMEMLOCK=infinity`, `STRATA_HC_Q8=1`, `STRATA_PF_FUSED=1`, `STRATA_PF_FUSED_MXFP4=1`, `STRATA_EXPDEC=1`, `STRATA_ADAPT_OVERLAP_RESIDENT=1`, `--adapt-async 1`):
+Measured with `bench_protocol.py` (prefill ladder + decode scenarios, cold KV) on the production server (`--kv q4_0`, `--max-context 262144`, `--spec 7 --draft dflash2`, `STRATA_HC_Q8=1`, `STRATA_PF_FUSED=1`, `STRATA_PF_FUSED_MXFP4=1`, `STRATA_EXPDEC=1`, `STRATA_ADAPT_OVERLAP_RESIDENT=1`, `--adapt-async 1`, `STRATA_BATCH_KV_GROW=1`, `STRATA_ADMIT_FAIR=1`, `STRATA_BATCH_DF2=0`, VRAM at 1380 MHz):
 
 | Prefill Length | Speed | Wall |
 |---:|---:|---:|
-| 2K | **1,837.4 tok/s** | — |
-| 4K | **4,085.6 tok/s** | — |
-| 8K | **4,719.7 tok/s** | — |
-| 16K | **5,051.5 tok/s** | — |
-| 32K | **4,961.6 tok/s** | — |
-| 65K | **5,074.5 tok/s** | 10.5 s |
-| 131K | **5,037.6 tok/s** | 20.9 s |
+| 2K | **3,155.1 tok/s** | 0.7 s |
+| 4K | **4,631.9 tok/s** | 0.9 s |
+| 8K | **4,831.8 tok/s** | 1.7 s |
+| 16K | **5,165.9 tok/s** | 3.2 s |
+| 32K | **5,070.4 tok/s** | 6.4 s |
+| 65K | **5,150.2 tok/s** | 12.6 s |
+| 131K | **4,943.3 tok/s** | 26.2 s |
 
 | Decode Scenario | Speed |
 |---|---:|
-| `short` | **66.70 tok/s** |
-| `prose` | **79.70 tok/s** |
-| `code` | **99.40 tok/s** |
-| `json` | **76.70 tok/s** |
+| `short` | **83.80 tok/s** |
+| `prose` | **89.10 tok/s** |
+| `code` | **120.60 tok/s** |
+| `json` | **111.10 tok/s** |
+
+Concurrent decode (coding prompts, 384 tok/stream, aggregate tokens/s): c1 123.4, c2 124.0, c4 164.3, c8 166.5 — the ceiling is ~165 tok/s at 4+ streams; beyond `--batch 4` it is queueing, not parallelism.
 
 ## Quick Build & Run
 
