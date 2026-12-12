@@ -1,5 +1,45 @@
 # Changelog
 
+## v0.7.4 — Fair Admission (STRATA_ADMIT_FAIR) + Slot Drafts Off — 2026-12-12
+
+Release [`v0.7.4`](https://github.com/dardeaw/strata-mxfp4-rdna/releases/tag/v0.7.4).
+Source: `main` on top of v0.7.3 (batch slots elastic preserved). Serve-layer
+change only — the engine binary is unchanged (v0.7.3, `strata-v0.7.3-bkvg`).
+Production on RX 9070 (gfx1201) runs with `STRATA_ADMIT_FAIR=1`,
+`STRATA_ADMIT_MAX_WAITING=32` (systemd `Environment=`, the server reads these
+at import) and `STRATA_BATCH_DF2=0` (engine env in the config).
+
+### Changes
+- **feat(serve)**: mbufo-style fair admission (`STRATA_ADMIT_FAIR=1`,
+  ported from `dardeaw/strata-nvfp4-volta` v0.7.4/v0.7.5 `cd850c8cce` /
+  `1a0f0d28e2`): per-client round-robin over the control-line queue
+  (last-admitted client rotates to the back; `X-Client-Id` header, else
+  source IP), with `STRATA_ADMIT_SHORT_FIRST` applying inside a bucket,
+  due-decoder priority (a decoding continuation goes before a fresh
+  arrival, `_due_waiting`), a bounded queue (`STRATA_ADMIT_MAX_WAITING`,
+  over-limit requests get an immediate 503), and the matching slot-claim
+  gate (`_slot_claim_ok`: only the rotation leader's waiters may claim a
+  free slot). Default off = previous FIFO.
+- **ops**: slot DFlash2 drafts (`STRATA_BATCH_DF2`, on by default when
+  `--draft dflash2` meets `--batch`) measured as a net loss on the 16 GB
+  tiered card and turned off in production: every batch window carried
+  each slot's token plus spare-row drafts, acceptance did not cover the
+  longer windows, while the solo path is unchanged. Set
+  `STRATA_BATCH_DF2=1` to force them back on.
+
+### Measured on RX 9070 (interleaved arms, fresh restart per arm)
+| arm | c4 prose | c4 struct | c1 prose | c1 struct |
+|---|---|---|---|---|
+| slot drafts on (v0.7.3 prod) | 138–140 | 132–133 | 89–90 | 117–119 |
+| `STRATA_BATCH_DF2=0` | 163–165 | 157–158 | 87–91 | 113–119 |
+
+Window shape: drafts on = 4.2–6.3 rows, 26.9–42.6 ms/window (emit
+2.3–8.0 ms); drafts off = 3.9 rows, 21.6–22.9 ms/window (emit 0 ms).
+Flood fairness (8-inflight flooder vs short victim): victim TTFT
+~1.6 s mean off → ~0.3 s in 3 of 4 trials on; aggregate throughput
+unchanged within noise. ITL now: solo 13.3 ms median, c2 14.9 ms,
+c4 20.8 ms per stream.
+
 ## v0.7.3 — Batch Slots Go Elastic (STRATA_BATCH_KV_GROW) — 2026-12-12
 
 Release [`v0.7.3`](https://github.com/dardeaw/strata-mxfp4-rdna/releases/tag/v0.7.3).
