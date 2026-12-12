@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.7.5 — README Benchmark Refresh + bench_protocol.py — 2026-12-12
+
+Release [`v0.7.5`](https://github.com/dardeaw/strata-mxfp4-rdna/releases/tag/v0.7.5).
+Source: `main` on top of v0.7.4 (fair admission + slot drafts off preserved;
+engine binary still v0.7.3). Documentation/tooling only — no behavior change.
+
+### Changes
+- **docs**: README Results block re-measured with `bench_protocol.py`
+  (prefill ladder + decode scenarios, cold KV) on the production server
+  (262144 ctx, `STRATA_BATCH_KV_GROW=1`, `STRATA_ADMIT_FAIR=1`,
+  `STRATA_BATCH_DF2=0`, VRAM 1380 MHz): prefill 3,155–5,166 tok/s,
+  decode short/prose/code/json 83.8/89.1/120.6/111.1 tok/s.
+- **tools**: `bench_protocol.py` added to the repo (was only on the
+  production host): the prefill ladder (2K–250K, NONCE, `reasoning_effort=off`),
+  the five decode scenarios and the 8-task agent suite, with
+  `timings.*_per_second` read with a wall-clock fallback.
+
 ## v0.7.4 — Fair Admission (STRATA_ADMIT_FAIR) + Slot Drafts Off — 2026-12-12
 
 Release [`v0.7.4`](https://github.com/dardeaw/strata-mxfp4-rdna/releases/tag/v0.7.4).
