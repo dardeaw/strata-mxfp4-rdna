@@ -12100,14 +12100,14 @@ int main(int argc, char** argv) {
         if (!kvg.on || pools.empty()) return true;
         const int64_t cur = strata::core::qsa_kv_elastic_cells_of(pools);
         if (cells <= cur) return true;
-        const int64_t target = strata::core::kv_grow_target(cells, kvg.step, o.max_context);
-        const int64_t need = strata::core::qsa_kv_elastic_need_of(pools, target);
+        int64_t target = strata::core::kv_grow_target(cells, kvg.step, o.max_context);
+        int64_t need = strata::core::qsa_kv_elastic_need_of(pools, target);
         if (need == 0) return true;
         quiesce();
         int64_t gave = 0, moved = 0;
         // the expert cache gives the K/V slots only when kvg_start found it able to (kvg.from_cache); otherwise the
         // K/V grows from new VRAM alone (grow_take below), as it does when the cache is at its floor
-        if (kvg.from_cache) {
+        auto evict_for_need = [&](int64_t floor_limit, int64_t top_limit, bool safe_top, int64_t need_chunks) -> bool {
             strata::core::VmmRange& r = *xcache.vmm_range();
             const uint64_t G = strata::core::vmm_granularity();
             std::vector<int32_t> owner;   // slot -> residency index
@@ -12124,12 +12124,12 @@ int main(int argc, char** argv) {
             const auto& lay = strata::kernels::cpu::expert_layout();
             auto freeable = [&]() -> int64_t {   // mapped chunks wholly inside [lo, top): a chunk a live slot shares stays
                 const int64_t c0 = (int64_t) ((xcache.slot_offset(kvg.lo) + G - 1) / G);
-                const int64_t c1 = (int64_t) (xcache.slot_offset(kvg.top) / G);
+                const int64_t c1 = (int64_t) (xcache.slot_offset(safe_top ? kvg.top : top_limit) / G);
                 int64_t k = 0;
                 for (int64_t c = c0; c < c1; ++c) k += r.mapped(c) ? 1 : 0;
                 return k;
             };
-            while ((int64_t) kvg.spare.size() + freeable() < need && kvg.lo > kvg.floor) {
+            while ((int64_t) kvg.spare.size() + freeable() < need_chunks && kvg.lo > floor_limit) {
                 if (owner.empty()) {
                     owner.assign((size_t) xcache.slots(), -1);
                     for (size_t i = 0; i < host_res.size(); ++i)
@@ -12173,17 +12173,23 @@ int main(int argc, char** argv) {
             }
             {
                 const int64_t c0 = (int64_t) ((xcache.slot_offset(kvg.lo) + G - 1) / G);
-                const int64_t c1 = (int64_t) (xcache.slot_offset(kvg.top) / G);
-                for (int64_t c = c0; c < c1; ++c)
+                const int64_t c1 = (int64_t) (xcache.slot_offset(safe_top ? kvg.top : top_limit) / G);
+                const int64_t live_lo_end = (int64_t) (xcache.slot_offset(kvg.lo) / G);
+                const int64_t live_hi_beg = safe_top ? c1 : (int64_t) (xcache.slot_offset(kvg.top) / G);
+                for (int64_t c = c0; c < c1; ++c) {
+                    if (!safe_top && (c < live_lo_end || c >= live_hi_beg)) continue;   // retry: leave live slots mapped
                     if (r.mapped(c))
                         if (const strata::core::VmmChunk h = r.unmap(c)) kvg.spare.push_back(h);
+                }
             }
             if (gave > 0 &&
                 cudaMemcpy(d_res, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
                 std::fprintf(stderr, "strata: the residency table upload failed: %s\n", cudaGetErrorString(cudaGetLastError()));
                 return false;
             }
-        }
+            return true;
+        };
+        if (!evict_for_need(kvg.floor, kvg.top, true, need)) return false;
         int64_t fresh = 0;
         auto grow_take = [&]() -> strata::core::VmmChunk {
             if (kvg.spare.empty()) { ++fresh; return 0; }   // the cache is at its floor: new memory
@@ -12196,6 +12202,24 @@ int main(int argc, char** argv) {
         if (!ok && strata::core::conversation_park_vram_release_all() > 0) {
             (void) cudaGetLastError();
             ok = strata::core::qsa_kv_elastic_grow_of(pools, target, grow_take);
+        }
+        if (!ok && kvg.from_cache && kvg.lo > 0) {
+            // Fresh VRAM ran out with the cache at its floor: a request inside --max-context
+            // must still fit (the cache simply holds fewer experts while it is live), so give
+            // up the floor slots too and retry once. The failed attempt may have mapped part
+            // of the rounded-up target, so remember what it reached before the retry.
+            const int64_t reached = strata::core::qsa_kv_elastic_cells_of(pools);
+            std::fprintf(stderr, "strata: the K/V grow ran out of VRAM at the expert-cache floor; retrying below it\n");
+            (void) cudaGetLastError();
+            need = strata::core::qsa_kv_elastic_need_of(pools, std::max(reached, cells));
+            if (evict_for_need(0, kvg.top, true, need)) {
+                const int64_t want = std::min(cells, o.max_context);
+                const int64_t exact = strata::core::kv_grow_target(want, 256, o.max_context);
+                target = std::max(reached, exact);
+                // The first attempt's spare pool is spent; evict_for_need above refilled
+                // it from the floor slots, and take() draws those before new chunks.
+                ok = strata::core::qsa_kv_elastic_grow_of(pools, target, grow_take);
+            }
         }
         kvg.fresh += fresh;
         kvg.cells = strata::core::qsa_kv_elastic_cells_of(pools);
