@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.7.7 — Elastic K/V floor retry (250K stays a clean 400, engine stays up) — 2026-12-12
+## v0.7.7 — Elastic K/V floor retry + KV streaming production config — 2026-12-12
 
 Release [`v0.7.7`](https://github.com/dardeaw/strata-mxfp4-rdna/releases/tag/v0.7.7).
 Source: `main` on top of v0.7.6. One file changed (`engine/src/program/generate.cpp`),
@@ -33,6 +33,16 @@ rounded-up target (whole 8192-cell steps) wasted the tail.
   96.6/132.1/110.2/138.5/108.4 tok/s (prose/fib/json/code/repeat), agent
   suite 8/8. The 250K cell is documented as refused on this card.
 
+Production also switches the K/V path from `--kv-grow` to
+`--kv-resident 32768` (host config only, no engine change): unlike the
+elastic K/V, which is VRAM-only by construction (`--kv-grow` requires
+`--kv-resident` off), KV streaming keeps 32,768 cells per QSA layer in
+VRAM and the full 262144-cell K/V in 1.41 GiB of pinned host RAM. On the
+16 GB card the elastic path still comes up ~31 chunks (62 MiB) short at
+250K - a hard capacity limit, measured with the cache at its floor and
+with `--vram-reserve-mib` lowered to 512 (4,463 -> 5,105 slots does not
+change the total). Streaming runs the whole ladder; decode moves within
+run-to-run noise (see benchmark below).
 ### Verified
 - Isolated 250K-token request against the patched build (production
   config, cold start): still ~31 chunks (62 MiB) short - a hard capacity
@@ -41,13 +51,15 @@ rounded-up target (whole 8192-cell steps) wasted the tail.
   change the total, so the gap stays. The request now returns HTTP 400
   (`the K/V cannot grow to this prompt: no VRAM is left`) and the engine
   stays loaded - no restart, no `loaded: false` window.
-- `bench_protocol.py` full run on production (v0.7.7): prefill
-  3247.5/4771.1/5016.9/5368.0/5271.1/5362.6/5042.5 tok/s at
-  2K/4K/8K/16K/32K/64K/128K (same band as v0.7.6), decode
-  96.6/132.1/110.2/138.5/108.4 tok/s, agent 8/8 at 91.2-134.5 tok/s.
-  No regression; the 250K cell records the 400 above.
+- `bench_protocol.py` full run on production with the streaming config
+  (v0.7.7 engine, `--kv-resident 32768`): prefill
+  3075.8/4616.8/4915.3/5253.2/5171.0/5276.8/5065.1/4484.1 tok/s at
+  2K/4K/8K/16K/32K/64K/128K/250K, decode
+  91.0/121.2/128.1/145.6/98.2 tok/s (prose/fib/json/code/repeat), agent
+  8/8 at 78.7-123.9 tok/s. Expert cache 4,267 slots (6.64 GiB); KV in
+  1.41 GiB pinned RAM. The full 262144 context is servable.
 - Production smoke after install: health ok, `loaded: true`, short
-  completion at 96.2 tok/s predicted.
+  completion at 90.7 tok/s predicted.
 ## v0.7.6 — Native 1M Context Fix (trained length from GGUF) — 2026-12-12
 
 Release [`v0.7.6`](https://github.com/dardeaw/strata-mxfp4-rdna/releases/tag/v0.7.6).

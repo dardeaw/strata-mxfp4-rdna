@@ -22,42 +22,39 @@ Branch of `strata-mxfp4-rdna` (`qwen4-35b-a3b`) rebased onto upstream **Strata `
 
 ## Results — RX 9070 16 GB (`gfx1201`, Nobara Linux)
 
-Measured with `bench_protocol.py` (prefill ladder + decode scenarios, cold KV) on the production server (`--kv q4_0`, `--kv-grow`, `--max-context 262144`, `--spec 7 --draft dflash2`, `STRATA_HC_Q8=1`, `STRATA_PF_FUSED=1`, `STRATA_PF_FUSED_MXFP4=1`, `STRATA_EXPDEC=1`, `STRATA_ADAPT_OVERLAP_RESIDENT=1`, `--adapt-async 1`, `STRATA_BATCH_KV_GROW=1`, `STRATA_ADMIT_FAIR=1`, `STRATA_BATCH_DF2=0`, `--vram-reserve-mib 1536`, VRAM at 1380 MHz), engine v0.7.7, 2026-12-12.
+Measured with `bench_protocol.py` (prefill ladder + decode scenarios, cold KV) on the production server (`--kv q4_0`, `--kv-resident 32768`, `--max-context 262144`, `--spec 7 --draft dflash2`, `STRATA_HC_Q8=1`, `STRATA_PF_FUSED=1`, `STRATA_PF_FUSED_MXFP4=1`, `STRATA_EXPDEC=1`, `STRATA_ADAPT_OVERLAP_RESIDENT=1`, `--adapt-async 1`, `STRATA_ADMIT_FAIR=1`, `STRATA_BATCH_DF2=0`, `STRATA_BATCH_KV_GROW=0`, `--vram-reserve-mib 1536`, VRAM at 1380 MHz), engine v0.7.7, 2026-12-12.
+
+KV streaming keeps 32,768 cells per QSA layer resident in VRAM and the
+full K/V in 1.41 GiB of pinned host RAM, so every length up to the
+262144 context runs; the expert cache holds 4,267 slots (6.64 GiB).
 
 Prefill (cold KV, `timings.prompt_per_second`):
 
 | Length | Tokens | Speed | Wall |
 |---:|---:|---:|---:|
-| 2K | 2,044 | **3,247.5 tok/s** | 0.6 s |
-| 4K | 4,033 | **4,771.1 tok/s** | 0.9 s |
-| 8K | 8,172 | **5,016.9 tok/s** | 1.6 s |
-| 16K | 16,155 | **5,368.0 tok/s** | 3.0 s |
-| 32K | 32,250 | **5,271.1 tok/s** | 6.1 s |
-| 64K | 64,613 | **5,362.6 tok/s** | 12.1 s |
-| 128K | 129,149 | **5,042.5 tok/s** | 25.7 s |
-| 250K | — | refused (HTTP 400) | — |
-
-The 250K cell exceeds what fits in 16 GB alongside the expert cache: the
-elastic K/V grows by taking expert-cache slots (down to its floor) and then
-fresh VRAM, and still comes up ~31 chunks (about 62 MiB) short. The request
-is refused with HTTP 400 and the engine stays up; prompts up to 128K run at
-full speed.
+| 2K | 2,046 | **3,075.8 tok/s** | 0.7 s |
+| 4K | 4,036 | **4,616.8 tok/s** | 0.9 s |
+| 8K | 8,179 | **4,915.3 tok/s** | 1.7 s |
+| 16K | 16,170 | **5,253.2 tok/s** | 3.1 s |
+| 32K | 32,284 | **5,171.0 tok/s** | 6.3 s |
+| 64K | 64,664 | **5,276.8 tok/s** | 12.3 s |
+| 128K | 129,254 | **5,065.1 tok/s** | 25.6 s |
+| 250K | 246,011 | **4,484.1 tok/s** | 55.0 s |
 
 Decode (`timings.predicted_per_second`, DFlash2 acceptance in parentheses):
 
 | Scenario | Speed | Accept |
 |---|---:|---:|
-| `prose` | **96.6 tok/s** | 58.4% |
-| `fib` | **132.1 tok/s** | 63.6% |
-| `json` | **110.2 tok/s** | 61.8% |
-| `code` | **138.5 tok/s** | 65.5% |
-| `repeat` | **108.4 tok/s** | 63.2% |
+| `prose` | **91.0 tok/s** | 59.5% |
+| `fib` | **121.2 tok/s** | 57.4% |
+| `json` | **128.1 tok/s** | 69.5% |
+| `code` | **145.6 tok/s** | 77.2% |
+| `repeat` | **98.2 tok/s** | 54.9% |
 
 Agent tool-call suite (8 tasks, `bench_protocol.py`): 8/8 passed,
-91.2-134.5 tok/s.
+78.7-123.9 tok/s.
 
 Concurrent decode (coding prompts, 384 tok/stream, aggregate tokens/s): c1 123.4, c2 124.0, c4 164.3, c8 166.5 — the ceiling is ~165 tok/s at 4+ streams; beyond `--batch 4` it is queueing, not parallelism.
-
 ## Quick Build & Run
 
 ```bash
