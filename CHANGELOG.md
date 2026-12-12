@@ -1,5 +1,46 @@
 # Changelog
 
+## v0.7.6 — Native 1M Context Fix (trained length from GGUF) — 2026-12-12
+
+Release [`v0.7.6`](https://github.com/dardeaw/strata-mxfp4-rdna/releases/tag/v0.7.6).
+Source: `main` on top of v0.7.5. Bug fix only — vector behavior unchanged for
+existing 262144 runs (type none is the identity rotation either way).
+
+### The bug
+Qwen4-35B-A3B is a native 1M model: its GGUF declares
+`qwen4exp.context_length = 1048576` with NO `rope.scaling.*` keys, so no
+YaRN is needed at 512K or 1M. Strata nonetheless hardcoded the trained
+length as 262144 in two places:
+
+- `engine/src/program/generate.cpp`: `RopeScaling::orig_ctx` defaulted to
+  262144 and only a `rope.scaling.original_context_length` key could move
+  it - a file that names none (this one) always read as "trained 262144",
+  so any `--max-context` past that printed a false past-trained warning
+  and pointed at YaRN as the fix.
+- `terminal/setup.py`: `derived_factor` / `resolve_rope` defaulted
+  `trained=262144`, so setup automatically attached `--rope-scaling yarn`
+  (factor 2 at 512K) to every context past 256K - actively wrong for a
+  native-1M model - and refused an explicit `--rope-scaling none` there.
+
+### Changes
+- **fix(engine)**: when the model file names no `rope.scaling.*` keys,
+  `orig_ctx` falls back to the file's own `<arch>.context_length`
+  (1048576 here). Precedence is unchanged otherwise:
+  `--yarn-orig-ctx` > `rope.scaling.original_context_length` >
+  `context_length` > struct default. The past-trained warning now fires
+  only past the model's real length.
+- **fix(setup)**: `trained` defaults to 1048576 and the context menu gains
+  1M; 512K setup runs now resolve to (None, None) - no scaling flags -
+  instead of auto-yarn. `resolve_rope` messages name the actual trained
+  length.
+
+### Verified
+- `terminal/tools/test_setup_rope.py`: 19 tests pass (rewritten for the
+  native-1M defaults: 512K/1M add nothing, past-1M still refuses none).
+- Engine at `--max-context 524288`, no rope flags (patched build):
+  exit 0, no past-trained warning, no scaling active - the 512K run is
+  plain native angles. Production (262144) unchanged.
+
 ## v0.7.5 — README Benchmark Refresh + bench_protocol.py — 2026-12-12
 
 Release [`v0.7.5`](https://github.com/dardeaw/strata-mxfp4-rdna/releases/tag/v0.7.5).

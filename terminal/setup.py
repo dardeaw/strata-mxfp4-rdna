@@ -740,7 +740,7 @@ UNSLOTH_MIN_RAM_GB = 48         # the RAM-budget mode below which setup says an 
 # the trained range are out of spec.
 # 204800 (200K) sits between 128K and 256K: it is inside the trained 262144, so it needs no rope scaling and
 # costs ~2.8 GB of 8-bit KV with IQ3_S (vs ~3.6 GB at 256K) - a middle step for PCs that cannot hold 256K.
-CONTEXTS = [8192, 32768, 65536, 131072, 204800, 262144, 393216, 524288]
+CONTEXTS = [8192, 32768, 65536, 131072, 204800, 262144, 393216, 524288, 1048576]
 # The model families: the same architecture, weights in the same three GSQ-RCO sizes, different files.
 FAMILIES = {
     "qwen": {"title": "Qwen3.8-Flash-Next", "by": "Qwen; GSQ-RCO quants by ISTA-DASLab",
@@ -9878,7 +9878,7 @@ def write_run_script(model, cfg_path, port, open_browser=True):
 
 
 # ------------------------------------------------------------------------------------------------ the rope config
-def derived_factor(ctx: int, trained: int = 262144) -> float:
+def derived_factor(ctx: int, trained: int = 1048576) -> float:
     """The automatic extension factor: the FINAL context over the trained one, at least 1.
 
     Factor 1 removes the automatic expansion - the trained angles stand as they are - but it is not a
@@ -9887,7 +9887,7 @@ def derived_factor(ctx: int, trained: int = 262144) -> float:
     return max(1.0, float(ctx) / float(trained))
 
 
-def resolve_rope(ctx: int, scaling, scale, trained: int = 262144):
+def resolve_rope(ctx: int, scaling, scale, trained: int = 1048576):
     """The rope config for the context ACTUALLY SERVED: (scaling, scale); scaling None = no scaling flags.
 
     An explicit --rope-scaling/--rope-scale always wins - a valid user-supplied factor is kept verbatim even
@@ -9904,15 +9904,15 @@ def resolve_rope(ctx: int, scaling, scale, trained: int = 262144):
     if ctx <= trained:
         if scale is not None and scaling in (None, "none"):
             raise ValueError("--rope-scale needs --rope-scaling linear or yarn (the chosen context fits the "
-                             "trained 262144, so there is nothing to scale)")
+                             f"trained {trained}, so there is nothing to scale)")
         if scaling in (None, "none"):
             return None, None          # the stock model, by choice or by default
         return scaling, scale if scale is not None else derived_factor(ctx, trained)
     if scaling == "none":
-        raise ValueError(f"a {ctx // 1024}K context is past the model's trained 262144, and --rope-scaling none "
+        raise ValueError(f"a {ctx // 1024}K context is past the model's trained {trained}, and --rope-scaling none "
                          "keeps the stock angles there - the model has never seen those positions, so the setup "
                          "refuses the combination instead of quietly overriding it. Pick --rope-scaling yarn or "
-                         "linear, or rerun with --context 262144 or lower")
+                         "linear, or rerun with --context {trained} or lower")
     return scaling or "yarn", scale if scale is not None else derived_factor(ctx, trained)
 
 
@@ -10392,7 +10392,7 @@ def feed_models_setup(feed: str | None = None, fetch: bool = True) -> None:
 
 def own_path_contexts() -> list:
     """The context sizes the own-path menu offers: up to the model's trained 262,144 (no rope scaling on this path yet)."""
-    return [c for c in CONTEXTS if c <= 262144]
+    return [c for c in CONTEXTS if c <= 1048576]
 
 
 def own_path_context(fam: dict, vram_gb: float, model: str | None = None) -> int:
@@ -10583,7 +10583,7 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
             say(f"  {i}) {c // 1024}K tokens" + ("   (recommended for your GPU)" if c == rec_ctx else ""))
         ctx = ctxs[int(ask("Context?", [str(i) for i in range(1, len(ctxs) + 1)], str(ctxs.index(rec_ctx) + 1),
                            a.yes)) - 1]
-    if ctx > 262144:
+    if ctx > 1048576:
         warn(f"{ctx // 1024}K is past {fam['title']}'s trained 262,144 positions and this engine path has no rope "
              "scaling yet: kept as you chose, but answers past 256K are untested")
     too_big = own_path_context_warning(fam, model, float(gpu.get("vram_gb", 0.0)), ctx)
@@ -14966,7 +14966,7 @@ def main() -> int:
         for i, c in enumerate(CONTEXTS, 1):
             need_c = ctx_ram_need(model, c, low_ram)
             note = ("   (recommended for your GPU)" if c == rec_ctx else "") + \
-                   ("   (experimental: setup adds rope scaling)" if c > 262144 else "") + \
+                   ("   (experimental: setup adds rope scaling)" if c > 1048576 else "") + \
                    (f"   (needs ~{need_c:.0f} GB RAM, this PC has {ram:.0f}: may run out of memory)"
                     if c > 131072 and need_c is not None and need_c > ram else "")
             say(f"  {i}) {c // 1024}K tokens{note}")
@@ -14981,7 +14981,7 @@ def main() -> int:
              f"{ram:.0f}. Kept as you chose: it may be slower or run out of RAM under load. {rec_ctx // 1024}K is the "
              "recommended size.")
     scaling = a.rope_scaling
-    if ctx > 262144 and scaling is None and not a.yes:
+    if ctx > 1048576 and scaling is None and not a.yes:
         # the interactive path: one question, yarn preselected (llama.cpp's extension method, recall-tested
         # here at 512K).  With --yes nothing prints: resolve_rope takes yarn below and the ok() line says so.
         say()
@@ -14995,7 +14995,7 @@ def main() -> int:
     except ValueError as e:
         fail(str(e))
     if scaling is not None:
-        origin = ("final context / trained 262144; override with --rope-scale" if a.rope_scale is None
+        origin = ("final context / trained 1048576; override with --rope-scale" if a.rope_scale is None
                   else "as requested")
         ok(f"rope scaling: {scaling}, factor {rope_scale:g} ({origin})")
     ok(f"context: {ctx} tokens")
