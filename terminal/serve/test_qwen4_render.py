@@ -129,14 +129,14 @@ class ServiceHooks(Qwen4Family):
         thinking = http_api.model_card_sampling("qwen4exp_q4_lite", True)
         instruct = http_api.model_card_sampling("qwen4exp_q4_lite", False)
         self.assertEqual(thinking, {"temperature": 1.0, "top_p": 0.95, "top_k": 20})
-        self.assertEqual(instruct, {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5})
+        self.assertEqual(instruct, {"temperature": 0.7, "top_p": 0.95, "top_k": 40, "min_p": 0.05, "presence_penalty": 1.5})
         for key, value in D.SAMPLING_THINKING.items():
             if key in thinking:
                 self.assertEqual(thinking[key], value)
         for key, value in D.SAMPLING_NON_THINKING.items():
             if key in instruct:
                 self.assertEqual(instruct[key], value)
-        self.assertEqual(http_api.model_card_sampling("qwen4exp_q4_lite", False, greedy=True), {"temperature": 0.7, "top_p": 0.8, "top_k": 20})      # a greedy request keeps no penalty
+        self.assertEqual(http_api.model_card_sampling("qwen4exp_q4_lite", False, greedy=True), {"temperature": 0.7, "top_p": 0.95, "top_k": 40, "min_p": 0.05})      # a greedy request keeps no penalty
         self.assertEqual(http_api.default_model_name({"arch": "qwen4exp_q4_lite"}), "qwen4-35b-a3b")
 
     def test_flash_next_words_are_untouched(self):
