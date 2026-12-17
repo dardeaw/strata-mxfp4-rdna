@@ -1835,6 +1835,93 @@ def unwrap_arguments(args: dict, props: dict) -> bool:
 RCALL_MAX = 32768        # the most of a `<tool_call>` inside the reasoning that is held while waiting for its end (#804)
 
 
+
+# --- SC->TW output post-processing (2026-12-17): convert Simplified to Traditional
+# Traditional on the way out, whatever the model emitted. Dictionary:
+# serve/sc2tw.json (zhconv zh2Hant merged with zh2TW overrides), maximal
+# forward matching. Streaming-safe via a per-kind holdback of (max key len - 1).
+import json as _sc2tw_json
+
+_SC2TW_MAP = None
+_SC2TW_FIRST = {}
+_SC2TW_HOLDBACK = 0
+
+
+def _sc2tw_load():
+    global _SC2TW_MAP, _SC2TW_FIRST, _SC2TW_HOLDBACK
+    if _SC2TW_MAP is not None:
+        return _SC2TW_MAP
+    _SC2TW_MAP = {}
+    try:
+        raw = _sc2tw_json.loads(Path(__file__).with_name("sc2tw.json").read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and raw:
+            _SC2TW_MAP = {str(k): str(v) for k, v in raw.items() if k}
+    except Exception:
+        _SC2TW_MAP = {}
+    first = {}
+    for k in _SC2TW_MAP:
+        if len(k) > first.get(k[0], 0):
+            first[k[0]] = len(k)
+    _SC2TW_FIRST = first
+    _SC2TW_HOLDBACK = max(first.values(), default=1) - 1
+    return _SC2TW_MAP
+
+
+def _sc2tw_convert(text, limit=None):
+    # Maximal forward matching over text[:limit]; returns (converted, consumed).
+    # A match may look past limit (into the holdback tail) but matches only
+    # start before limit, so consumed decisions are final once the full
+    # buffer is present when called from _SC2TWStream.feed.
+    if not text:
+        return "", 0
+    m = _sc2tw_load()
+    n = len(text) if limit is None else min(limit, len(text))
+    if not m:
+        return text[:n], n
+    out = []
+    i = 0
+    while i < n:
+        ml = _SC2TW_FIRST.get(text[i])
+        if ml:
+            hit = None
+            for ln in range(min(ml, len(text) - i), 0, -1):
+                sub = text[i:i + ln]
+                if sub in m:
+                    hit = (ln, m[sub])
+                    break
+            if hit:
+                out.append(hit[1])
+                i += hit[0]
+                continue
+        out.append(text[i])
+        i += 1
+    return "".join(out), i
+
+
+class _SC2TWStream:
+    __slots__ = ("buf",)
+
+    def __init__(self):
+        self.buf = ""
+
+    def feed(self, text):
+        if not text:
+            return ""
+        self.buf += text
+        _sc2tw_load()
+        limit = len(self.buf) - _SC2TW_HOLDBACK
+        if limit <= 0:
+            return ""
+        out, consumed = _sc2tw_convert(self.buf, limit)
+        self.buf = self.buf[consumed:]
+        return out
+
+    def flush(self):
+        out, _ = _sc2tw_convert(self.buf)
+        self.buf = ""
+        return out
+
+
 class OutputParser:
     """Incremental parser of the model's text. Feed deltas; get events. A tag split across deltas is held back
     until it is complete, so clients never see `<tool_` or `</thi`."""
@@ -3210,6 +3297,78 @@ class InklingOutputParser(JsonOutputParser):
         return out + super().finish(reason)
 
 
+
+class _SC2TWConvertMixin:
+    # Post-processes a parser's reasoning/content events through the SC->TW stream
+    # converters. Tool-call and other events pass through untouched (arguments are
+    # never rewritten). Wraps whichever parser class parser_for_template selects.
+
+    def _sc2tw_bufs(self):
+        bufs = self.__dict__.get("_sc2tw_bufmap")
+        if bufs is None:
+            bufs = self.__dict__["_sc2tw_bufmap"] = {"reasoning": _SC2TWStream(), "content": _SC2TWStream()}
+        return bufs
+
+    @property
+    def clean(self):
+        bufs = self.__dict__.get("_sc2tw_bufmap")
+        held = bool(bufs and (bufs["reasoning"].buf or bufs["content"].buf))
+        return super().clean and not held
+
+    def _convert_events(self, events, flush=False):
+        if not _sc2tw_load():
+            return events
+        bufs = self._sc2tw_bufs()
+        out = []
+
+        def emit(kind, txt):
+            if txt:
+                out.append(Event(kind, txt))
+
+        def flush_kind(kind):
+            emit(kind, bufs[kind].flush())
+
+        for ev in events:
+            kind = getattr(ev, "kind", None)
+            if kind in bufs:
+                flush_kind("content" if kind == "reasoning" else "reasoning")
+                emit(kind, bufs[kind].feed(getattr(ev, "text", "") or ""))
+            else:
+                flush_kind("reasoning")
+                flush_kind("content")
+                out.append(ev)
+        if flush:
+            flush_kind("reasoning")
+            flush_kind("content")
+        return out
+
+    def feed(self, delta):
+        return self._convert_events(super().feed(delta))
+
+    def finish(self, reason=None):
+        return self._convert_events(super().finish(reason), flush=True)
+
+
+_SC2TW_PARSER_CACHE = {}
+
+
+def _converted_parser_cls(cls):
+    got = _SC2TW_PARSER_CACHE.get(cls)
+    if got is not None:
+        return got
+    ns = {}
+    if any("feed_token" in c.__dict__ for c in cls.__mro__):
+        orig = cls.feed_token
+
+        def feed_token(self, piece, *, is_special, _orig=orig):
+            return self._convert_events(_orig(self, piece, is_special=is_special))
+
+        ns["feed_token"] = feed_token
+    got = type(cls.__name__ + "SC2TW", (_SC2TWConvertMixin, cls), ns)
+    _SC2TW_PARSER_CACHE[cls] = got
+    return got
+
+
 def parser_for_template(source: str | None):
     """The OutputParser class for a chat template's text, by the tool-call form the template documents (serve/toolformat.py):
     the JSON form gets JsonOutputParser; the XML form every Strata model ships with, templates without tools, and forms nothing
@@ -3217,9 +3376,13 @@ def parser_for_template(source: str | None):
     from serve import toolformat
     kind = toolformat.tool_format(source or "")
     if kind == "hy4":
-        return Hy4OutputParser
-    if kind == "ling32":
-        return Ling32OutputParser
-    if kind == "inkling2":
-        return InklingOutputParser
-    return JsonOutputParser if kind == "json" else OutputParser
+        cls = Hy4OutputParser
+    elif kind == "ling32":
+        cls = Ling32OutputParser
+    elif kind == "inkling2":
+        cls = InklingOutputParser
+    elif kind == "json":
+        cls = JsonOutputParser
+    else:
+        cls = OutputParser
+    return _converted_parser_cls(cls)
