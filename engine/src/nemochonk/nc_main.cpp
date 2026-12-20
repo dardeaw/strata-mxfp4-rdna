@@ -125,6 +125,8 @@ void print_usage() {
         "  --elastic 0|1          Enable CUDA VMM elastic KV <-> experts VRAM borrowing (default: 0)\n"
         "  --kv-init N            Initial mapped KV tokens when --elastic 1 (default: 4096)\n"
         "  --kv bf16|q8_0|q4_0    DSA K/V cache quantization format (default: bf16)\n"
+        "  --batch N              Mixed-batch request slots (default: 1; Phase 1: per-slot ctx = --ctx/N,\n"
+        "                         single GPU, request-granularity switching, --elastic off)\n"
         "  --promote N            Dynamic LRU expert promotion threshold in decode (default: 3, 0 = off)\n"
         "  --expert-profile P     Hot-expert preload profile: auto | off | PATH (default: auto)\n"
         "  --overlap 0|1          Shortcut MoE CPU/GPU overlap (default: 1)\n"
@@ -214,12 +216,12 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
     for (double g : pl.expert_vram_gib) total_expert_vram_gib += g;
     const int expert_cache_mib = (int)std::llround(total_expert_vram_gib * 1024.0);
     std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d "
-                "vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d mtp=%d images=%d\n",
+                "vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d mtp=%d images=%d slots=%d\n",
                 pl.num_gpus, cfg.num_blocks(), cfg.vocab_size, eng.max_chunk(),
                 total_gpu_experts, pl.total_moe_experts,
                 total_gpu_experts, pl.total_moe_experts, expert_cache_mib,
-                (int)pl.mtp_loaded, (int)eng.has_mmproj());
-    std::printf("READY %d stop\n", eng.max_ctx());
+                (int)pl.mtp_loaded, (int)eng.has_mmproj(), eng.batch_slots());
+    std::printf("READY %d stop\n", eng.eff_ctx());
     std::fflush(stdout);
 
     struct ServeCmd {
@@ -314,6 +316,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             float temp = 0.0f, top_p = 1.0f, min_p = 0.005f;
             int top_k = 0;
             uint64_t seed = 42;
+            int slot_id = 0;
             bool prefill_only = false;
             std::vector<std::string> image_paths;
             std::string tok_csv;
@@ -341,6 +344,9 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     } else if (k == "prefill") {
                         int iv = 0;
                         if (parse_i32_safe(v, iv) && iv != 0) prefill_only = true;
+                    } else if (k == "slot") {
+                        int iv = slot_id;
+                        if (parse_i32_safe(v, iv)) slot_id = iv;
                     } else if (k == "image") {
                         image_paths.push_back(nc_decode_serve_path(v));
                     }
@@ -357,7 +363,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 std::fflush(stdout);
                 continue;
             }
-            if ((int)ids.size() > opts.max_ctx) {
+            if ((int)ids.size() > eng.eff_ctx()) {
                 std::printf("ERR prompt_exceeds_ctx\n");
                 std::fflush(stdout);
                 continue;
@@ -370,6 +376,11 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             }
 
             std::string err;
+            if (!eng.select_slot(slot_id, err)) {
+                std::printf("ERR %s\n", err.c_str());
+                std::fflush(stdout);
+                continue;
+            }
             std::mt19937_64 rng(seed);
             std::vector<float> logits;
             int next_id = 0;
@@ -439,7 +450,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 effective_prompt_tokens = replace_placeholders
                     ? (ids.size() - img_pos.size() + img_total_tokens)
                     : (ids.size() + img_total_tokens);
-                if ((int)effective_prompt_tokens > opts.max_ctx) {
+                if ((int)effective_prompt_tokens > eng.eff_ctx()) {
                     std::printf("ERR prompt_exceeds_ctx\n");
                     std::fflush(stdout);
                     continue;
@@ -792,6 +803,7 @@ int main(int argc, char** argv) {
                 return 2;
             }
         }
+        else if (a == "--batch") opts.batch_slots = std::max(1, std::atoi(nx().c_str()));
         else if (a == "--promote") opts.promote_thresh = std::atoi(nx().c_str());
         else if (a == "--expert-profile") opts.expert_profile = nx();
         else if (a == "--overlap") opts.shortcut_overlap = (std::atoi(nx().c_str()) != 0);

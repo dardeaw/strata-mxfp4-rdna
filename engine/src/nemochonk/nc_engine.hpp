@@ -47,6 +47,9 @@ struct NcEngineOpts {
     bool elastic = false;               // --elastic: CUDA VMM dynamic KV <-> experts borrowing
     int kv_init_tokens = 4096;          // --kv-init: initial mapped KV tokens when elastic=true
     NcKvType kv_type = NcKvType::BF16;  // --kv: DSA K/V cache format (bf16 | q8_0 | q4_0)
+    int batch_slots = 1;                // --batch N: engine-level request slots (mixed-batch Phase 1:
+                                        // per-slot KV/GDP state, request-granularity switching, static
+                                        // KV partition max_ctx/N; single GPU, --elastic off)
     std::string mmproj_path;            // --mmproj PATH: optional GGUF Pixtral vision projector
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
     bool quiet = false;
@@ -283,6 +286,13 @@ public:
     // Reset sequence state (KV caches, indexer K caches, GDP conv+ssm states, pos=0)
     void reset_state();
 
+    // Mixed-batch Phase 1: make `slot` the active sequence state (swaps GDP/DSA/MTP/prefix
+    // state with the slot's record; cheap pointer-vector exchange, between requests only).
+    bool select_slot(int slot, std::string& err);
+    int batch_slots() const { return opts_.batch_slots; }
+    int active_slot() const { return active_slot_; }
+    int eff_ctx() const { return eff_ctx_; }  // per-slot context capacity (max_ctx / batch_slots)
+
     // Snapshot current KV+GDP state at cur_pos() into the prefix checkpoint ring (up to 4).
     bool save_prefix_checkpoint();
 
@@ -356,6 +366,8 @@ private:
     NcStats stats_;
     int cur_pos_ = 0;
     std::vector<int> active_tokens_;
+    int active_slot_ = 0;
+    int eff_ctx_ = 0;
 };
 
 
