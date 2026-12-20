@@ -3052,8 +3052,13 @@ class StrataEngine:
         if getattr(self, "nemochonk_engine", False) and not prefill_only:
             _nslots = int((getattr(self, "info", None) or {}).get("slots") or 1)
             if _nslots > 1:
+                # Hash only up to the end of the first turn: every later turn of the same conversation
+                # shares that prefix, so it lands back on the slot that holds its KV (prefix reuse);
+                # different first questions spread over the slots.
+                _inst_end = next((i for i, t in nemochonk_kind.nemochonk_family.TOKEN_TEXTS.items() if t == "[/INST]"), None)
+                _head = ids[:ids.index(_inst_end) + 1] if _inst_end in ids else ids[:16]
                 _h = 2166136261
-                for _t in ids[:64]:
+                for _t in _head:
                     _h = ((_h ^ (int(_t) & 0xFFFFFFFF)) * 16777619) & 0xFFFFFFFF
                 nc_slot = f" slot={_h % _nslots}"
         head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), split=getattr(self, 'split_engine', False))}{nc_slot} {embeddings}" if embeddings else \
