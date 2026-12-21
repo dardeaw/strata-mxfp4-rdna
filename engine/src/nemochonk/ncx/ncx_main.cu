@@ -143,7 +143,7 @@ constexpr int GDP_HEADS = 24, GDP_QK = 128, GDP_V = 64, GDP_HH = 3;
 constexpr int DQ = GDP_HEADS * GDP_QK, DK = GDP_HEADS * GDP_HH * GDP_QK, DV = GDP_HEADS * GDP_HH * GDP_V, DG = GDP_HEADS * GDP_V;
 constexpr int DD = GDP_HEADS, DB = GDP_HEADS * GDP_HH;
 constexpr int GDP_FUSED = DQ + DK + DV + DG + DD + DB;  // 18528
-constexpr int ATT_HEADS = 16, ATT_HD = 256, IDX_HEADS = 4, IDX_HD = 128, DSA_TOPK = 2048, IDX_TILE = 32;
+constexpr int ATT_HEADS = 16, ATT_HD = 256, IDX_HEADS = 4, IDX_HD = 128, DSA_TOPK = 2048, IDX_TILE = 128;  // was 32: fewer indexer launches per chunk (measured on RX 9070)
 constexpr float EPS = 1e-5f, DSA_EPS = 1e-6f, CLAMP = 16.0f, MAX_FORGET = 0.1f, ROUTED_SCALE = 3.16f;
 
 // A trunk linear [N,K]: int8 + per-64 float scale (S8_K re-laid out on the GPU) or plain BF16
@@ -253,6 +253,7 @@ struct Engine {
     ncx::ExpDesc* h_tab_ring = nullptr;  // sp-moe: pinned staging rings of the decode-step table / pair list (see pool_group)
     int* h_pairs_ring = nullptr;
     int ring_i = 0;
+    int h_pairs_ring_cap = 128;  // ints per pinned pairs-ring slot (grows to the largest prefill group)
     // sp-moe: per MoE layer table of the experts resident in the pool (base == nullptr: not resident). The decode kernels skip the pairs of absent experts, so the resident
     // experts of a layer are launched right after the router, BEFORE the host has the ids: the host round trip (D2H ids, classify, table / pair copies) is only on the path of the misses.
     ncx::ExpDesc* d_tab_all = nullptr;
@@ -1136,8 +1137,8 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     d_tab = dalloc<ncx::ExpDesc>(NEXP);
     CK(cudaMallocHost(&h_cpidx_pin, (size_t)std::max(Tmax, pp_max) * TOPK * 4));
     CK(cudaMallocHost(&h_ids, (size_t)std::max(Tmax, pp_max) * TOPK * 4));
-    CK(cudaMallocHost(&h_tab_ring, (size_t)16 * NEXP * sizeof(ncx::ExpDesc)));
-    CK(cudaMallocHost(&h_pairs_ring, (size_t)16 * 128 * sizeof(int)));
+    CK(cudaMallocHost(&h_tab_ring, (size_t)32 * NEXP * sizeof(ncx::ExpDesc)));
+    CK(cudaMallocHost(&h_pairs_ring, (size_t)32 * 128 * sizeof(int)));
     used_scratch = 0;
     {
         size_t fb = 0, tb = 0;
@@ -1665,19 +1666,25 @@ int Engine::pick_victim(const std::vector<char>& protect, bool hot_region, uint3
 
 // MoE routed branch in POOL mode: needs the router ids on the host
 void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::vector<int>>& by_e, int base_g, int T) {
-    // sp-moe: a decode step (T <= 8) stages the table and the pair list in PINNED ring buffers: cudaMemcpyAsync from pageable memory is staged by the driver and
-    // blocks the host for ~10-20 us each (2 per layer, 28 layers), while the GPU idles behind it. The ring is safe because the host waits for the router ids of every layer
-    // (all earlier copies have run by then) and a layer makes at most 3 calls. Prefill groups keep the pageable path (several groups per layer, no wait between them).
-    const bool ring = (T <= 8) && h_tab_ring != nullptr;
+    // sp-moe: the table and pair list are staged in PINNED ring buffers: cudaMemcpyAsync from pageable memory is staged by the driver and
+    // blocks the host for ~10-20 us each (2 per group, ~10 groups per layer in prefill), while the GPU idles behind it. The ring is safe because the host waits for the router ids of every layer
+    // (all earlier copies have run by then) and a layer makes at most ~12 calls (< the 32 ring slots; the pairs ring grows once, synced, to the largest group).
+    const bool ring = h_tab_ring != nullptr;
+    if (ring && T * TOPK > h_pairs_ring_cap) {
+        CK(cudaStreamSynchronize(st));
+        CK(cudaFreeHost(h_pairs_ring));
+        h_pairs_ring_cap = T * TOPK;
+        CK(cudaMallocHost(&h_pairs_ring, (size_t)32 * (size_t)h_pairs_ring_cap * sizeof(int)));
+    }
     std::vector<ncx::ExpDesc> tab_v;
     std::vector<int> pairs_v;
     ncx::ExpDesc* tab = nullptr;
     int* pairs = nullptr;
     int npairs = 0;
     if (ring) {
-        ring_i = (ring_i + 1) & 15;
+        ring_i = (ring_i + 1) & 31;
         tab = h_tab_ring + (size_t)ring_i * NEXP;
-        pairs = h_pairs_ring + (size_t)ring_i * 128;
+        pairs = h_pairs_ring + (size_t)ring_i * (size_t)h_pairs_ring_cap;
     } else {
         tab_v.assign((size_t)NEXP, ncx::ExpDesc{nullptr, 0, 0, 0, 0});
         pairs_v.reserve((size_t)T * TOPK);
