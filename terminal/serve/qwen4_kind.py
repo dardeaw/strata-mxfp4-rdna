@@ -42,6 +42,67 @@ def is_qwen4(cfg) -> bool:
     return cfg.get("arch") == ARCH or ref == REFERENCE or (isinstance(ref, str) and ref.startswith(REFERENCE + "/")) or exe.startswith("strata-q4-lite")
 
 
+def needs_move_before_start(cfg) -> bool:
+    """Fork stub for the upstream server.py call site: upstream moves a config saved for the
+    strata-q4-lite package to the main engine once before starting. This fork's engine IS the
+    q4-lite lineage (no saved-tier move exists), so the config is always used as-is."""
+    return False
+
+
+# Fork stubs for the upstream (0.2.34+) server.py call sites: each upstream helper injects
+# env/args for a newer engine packaging route this fork does not have. Returning the input
+# unchanged preserves this fork's sealed behaviour (the run config carries its own env/args).
+MOVE_FAILED_LINE = "Qwen4-35B-A3B could not start: its run config still names strata-q4-lite, which this Strata no longer has, and the one-time move to the main engine did not work. {note}"
+
+
+def move_before_start(cfg_path, cfg, **_kw):
+    return cfg
+
+
+def amd_main_cpu_reader(cfg, announce: bool = False):
+    return cfg
+
+
+def ram_floor_args(cfg, args, **_kw):
+    return args
+
+
+def with_ram_keep_env(cfg, args, env, **_kw):
+    return env
+
+
+def with_exact_default_env(cfg, env, **_kw):
+    return env
+
+
+def with_rtx30_exact_env(cfg, args, env, **_kw):
+    return env
+
+
+def with_kqp_metal_env(cfg, args, env, **_kw):
+    return env
+
+
+def with_nv_fast_env(cfg, args, env, **_kw):
+    return env
+
+
+def with_batch_slot_env(cfg, args, env, **_kw):
+    return env
+
+
+def with_dense_arena_env(cfg, args, env, **_kw):
+    return env
+
+
+def with_verify_async_env(cfg, env, **_kw):
+    return env
+
+
+def with_loop_hipblaslt_env(cfg, args, env, **_kw):
+    return env
+
+
 def parse_info(text: str) -> dict:
     """The key=value facts of an engine's `--info FILE --kv` line; {} when there is none."""
     for line in str(text or "").splitlines():

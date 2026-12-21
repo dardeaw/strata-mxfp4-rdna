@@ -1452,3 +1452,22 @@ def status(root: Path | None = None, *, backend: str | None = None, full: bool =
     except Exception:                                 # noqa: BLE001 - informational only
         pass
     return report
+
+
+# Fork addition (upstream 0.2.34, verbatim): the merged server.py/drafting.py call this.
+def cuda_devices_of_config(cfg) -> list[int] | None:
+    """The NVIDIA cards (numbers as nvidia-smi gives them) a run config runs its model on: its "gpu" (one card or a layer split), else its saved card roles (Main / Helper; Off cards left out).
+    None when it names none: the engine then takes its own default card, which is not known here (#8520)."""
+    if not isinstance(cfg, dict):
+        return None
+    try:
+        from strata_control import gpu_roles
+        roles, _ = gpu_roles.saved_roles(cfg)
+        raw = cfg.get("gpu")
+        items = raw if isinstance(raw, (list, tuple)) else ([] if raw is None or raw == "" else str(raw).split(","))
+        named = [int(str(x).strip()) for x in items if str(x).strip() != ""]
+        if roles is not None and not named:
+            named = gpu_roles.engine_order(roles)
+        return named or None
+    except (ValueError, TypeError, ImportError):
+        return None
