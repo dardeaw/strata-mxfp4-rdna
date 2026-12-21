@@ -3173,31 +3173,37 @@ __global__ void k_dsa_radix_topk(const float* __restrict__ scores, int score_str
 // Multi-block 11-bit parallel radix Top-K for long-context decode (kv_len up to 262,144+ in ~20 us!)
 // topk_scratch layout: [0..2047] g_hist, [2048..2051] g_meta {bound_bin, rem, out_cnt, cand_cnt}, [2052..] g_cand_idx
 __global__ void __launch_bounds__(256, 2)
-k_dsa_hist11(const float* __restrict__ scores, int kv_len, uint32_t* __restrict__ g_hist) {
+k_dsa_hist11(const float* __restrict__ scores, int kv_len, uint32_t* __restrict__ g_hist, int score_stride, int hist_stride, int pos_start) {
     __shared__ uint32_t s_hist[2048];
     for (int b = threadIdx.x; b < 2048; b += blockDim.x) s_hist[b] = 0;
     __syncthreads();
 
+    const int row = blockIdx.y;
+    const float* s_row = scores + (int64_t)row * score_stride;
+    uint32_t* g_hist_row = g_hist + (int64_t)row * hist_stride;
+    const int kv_len_row = min(kv_len, pos_start + row + 1);
     const int stride = gridDim.x * blockDim.x;
-    for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < kv_len; j += stride) {
-        uint32_t bin = float_to_ordered_u32(__ldg(scores + j)) >> 21;
+    for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < kv_len_row; j += stride) {
+        uint32_t bin = float_to_ordered_u32(__ldg(s_row + j)) >> 21;
         atomicAdd(&s_hist[bin], 1u);
     }
     __syncthreads();
 
     for (int b = threadIdx.x; b < 2048; b += blockDim.x) {
         uint32_t c = s_hist[b];
-        if (c) atomicAdd(&g_hist[b], c);
+        if (c) atomicAdd(&g_hist_row[b], c);
     }
 }
 
 __global__ void __launch_bounds__(256, 2)
-k_dsa_find_bin11(const uint32_t* __restrict__ g_hist, uint32_t* __restrict__ g_meta, int topk) {
+k_dsa_find_bin11(const uint32_t* __restrict__ g_hist, int hist_stride, int topk) {
     // 256-thread parallel coalesced load of 2048 bins (8 bins/thread, descending) -> ~2.5 us vs 62.5 us serial!
     __shared__ uint32_t s_h[2048];
     __shared__ uint32_t s_grp[256];
     const int tid = threadIdx.x;
-    const uint4* g4 = reinterpret_cast<const uint4*>(g_hist);
+    const uint32_t* g_hist_row = g_hist + (int64_t)blockIdx.y * hist_stride;
+    uint32_t* g_meta = const_cast<uint32_t*>(g_hist_row + 2048);
+    const uint4* g4 = reinterpret_cast<const uint4*>(g_hist_row);
     uint4* s4 = reinterpret_cast<uint4*>(s_h);
     s4[tid]       = __ldg(g4 + tid);
     s4[tid + 256] = __ldg(g4 + tid + 256);
@@ -3235,15 +3241,22 @@ k_dsa_find_bin11(const uint32_t* __restrict__ g_hist, uint32_t* __restrict__ g_m
 }
 
 __global__ void __launch_bounds__(256, 4)
-k_dsa_emit11(const float* __restrict__ scores, int kv_len, int topk,
-             uint32_t* __restrict__ g_meta, int32_t* __restrict__ topk_out, uint32_t* __restrict__ g_cand) {
+k_dsa_emit11(const float* __restrict__ scores, int kv_len, int pos_start, int topk,
+             uint32_t* __restrict__ g_hist, int hist_stride, int score_stride, int32_t* __restrict__ topk_out) {
+    const int row = blockIdx.y;
+    const float* s_row = scores + (int64_t)row * score_stride;
+    uint32_t* g_hist_row = g_hist + (int64_t)row * hist_stride;
+    uint32_t* g_meta = g_hist_row + 2048;
+    uint32_t* g_cand = g_hist_row + 2052;
+    int32_t* dst = topk_out + (int64_t)row * topk;
+    const int kv_len_row = min(kv_len, pos_start + row + 1);
     const uint32_t bound_bin = g_meta[0];
     const int stride = gridDim.x * blockDim.x;
-    for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < kv_len; j += stride) {
-        uint32_t bin = float_to_ordered_u32(__ldg(scores + j)) >> 21;
+    for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < kv_len_row; j += stride) {
+        uint32_t bin = float_to_ordered_u32(__ldg(s_row + j)) >> 21;
         if (bin > bound_bin) {
             uint32_t pos = atomicAdd(&g_meta[2], 1u);
-            if ((int)pos < topk) topk_out[pos] = j;
+            if ((int)pos < topk) dst[pos] = j;
         } else if (bin == bound_bin) {
             uint32_t cpos = atomicAdd(&g_meta[3], 1u);
             g_cand[cpos] = (uint32_t)j;
@@ -3252,9 +3265,14 @@ k_dsa_emit11(const float* __restrict__ scores, int kv_len, int topk,
 }
 
 __global__ void k_dsa_finish11(const float* __restrict__ scores, int topk,
-                               uint32_t* __restrict__ g_meta, int32_t* __restrict__ topk_out,
-                               const uint32_t* __restrict__ g_cand) {
+                               uint32_t* __restrict__ g_hist, int hist_stride, int score_stride, int32_t* __restrict__ topk_out) {
     const int tid = threadIdx.x;
+    const int row = blockIdx.y;
+    const float* s_row = scores + (int64_t)row * score_stride;
+    const uint32_t* g_hist_row = g_hist + (int64_t)row * hist_stride;
+    const uint32_t* g_meta = g_hist_row + 2048;
+    const uint32_t* g_cand = g_hist_row + 2052;
+    int32_t* dst = topk_out + (int64_t)row * topk;
     const uint32_t bound_bin = g_meta[0];
     const uint32_t rem0      = g_meta[1];
     const uint32_t out_base  = g_meta[2];
@@ -3283,7 +3301,7 @@ __global__ void k_dsa_finish11(const float* __restrict__ scores, int topk,
         __syncthreads();
         const uint32_t pref = s_prefix;
         for (uint32_t i = (uint32_t)tid; i < n_cand; i += blockDim.x) {
-            uint32_t key = float_to_ordered_u32(__ldg(scores + g_cand[i]));
+            uint32_t key = float_to_ordered_u32(__ldg(s_row + g_cand[i]));
             if ((key & mask) == pref) {
                 atomicAdd(&hist[(key >> shift) & 0x7Fu], 1u);
             }
@@ -3306,17 +3324,17 @@ __global__ void k_dsa_finish11(const float* __restrict__ scores, int topk,
     const uint32_t thresh = s_prefix;
     for (uint32_t i = (uint32_t)tid; i < n_cand; i += blockDim.x) {
         uint32_t j = g_cand[i];
-        if (float_to_ordered_u32(__ldg(scores + j)) > thresh) {
+        if (float_to_ordered_u32(__ldg(s_row + j)) > thresh) {
             uint32_t pos = atomicAdd(&s_wcnt, 1u);
-            if ((int)pos < topk) topk_out[pos] = (int32_t)j;
+            if ((int)pos < topk) dst[pos] = (int32_t)j;
         }
     }
     __syncthreads();
     for (uint32_t i = (uint32_t)tid; i < n_cand; i += blockDim.x) {
         uint32_t j = g_cand[i];
-        if (float_to_ordered_u32(__ldg(scores + j)) == thresh) {
+        if (float_to_ordered_u32(__ldg(s_row + j)) == thresh) {
             uint32_t pos = atomicAdd(&s_wcnt, 1u);
-            if ((int)pos < topk) topk_out[pos] = (int32_t)j;
+            if ((int)pos < topk) dst[pos] = (int32_t)j;
         }
     }
 }
@@ -3355,6 +3373,28 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
 indexer_topk:
 
     if (scores_only) return;
+    if (T > 1 && max_kv > 8192 && !std::getenv("NCX_NO_HIST11")) {
+        // Multi-row hist11 selection (2 passes over the scores vs radix's 5): scores are
+        // already materialized by the WMMA/vec scorer above; this replaces only selection.
+        const int hist_stride = 2052 + max_kv;
+        const size_t need = (size_t)T * (size_t)hist_stride;
+        static uint32_t* g_scratch11 = nullptr;
+        static size_t g_scratch11_cap = 0;
+        if (need > g_scratch11_cap) {
+            if (g_scratch11) { cudaStreamSynchronize(stream); cudaFree(g_scratch11); }
+            if (cudaMalloc(&g_scratch11, need * sizeof(uint32_t)) != cudaSuccess) { cudaGetLastError(); g_scratch11 = nullptr; }
+            else g_scratch11_cap = need;
+        }
+        if (g_scratch11) {
+            cudaMemsetAsync(g_scratch11, 0, need * sizeof(uint32_t), stream);
+            const int nb = std::min(82, (max_kv + 1023) / 1024);
+            k_dsa_hist11<<<dim3(nb, T), 256, 0, stream>>>(score_scratch, max_kv, g_scratch11, max_kv, hist_stride, pos_start);
+            k_dsa_find_bin11<<<dim3(1, T), 256, 0, stream>>>(g_scratch11, hist_stride, topk);
+            k_dsa_emit11<<<dim3(nb, T), 256, 0, stream>>>(score_scratch, max_kv, pos_start, topk, g_scratch11, hist_stride, max_kv, topk_out);
+            k_dsa_finish11<<<dim3(1, T), 256, 0, stream>>>(score_scratch, topk, g_scratch11, hist_stride, max_kv, topk_out);
+            return;
+        }
+    }
     if (T == 1 && max_kv > 8192 && max_kv > topk && topk_scratch != nullptr) {
         uint32_t* g_hist = topk_scratch;
         uint32_t* g_meta = topk_scratch + 2048;
@@ -3362,10 +3402,11 @@ indexer_topk:
         cudaMemsetAsync(g_hist, 0, 2048 * sizeof(uint32_t), stream);
         int nb = (max_kv + 4095) / 4096;
         if (nb > 82) nb = 82;
-        k_dsa_hist11<<<nb, 256, 0, stream>>>(score_scratch, max_kv, g_hist);
-        k_dsa_find_bin11<<<1, 256, 0, stream>>>(g_hist, g_meta, topk);
-        k_dsa_emit11<<<nb, 256, 0, stream>>>(score_scratch, max_kv, topk, g_meta, topk_out, g_cand);
-        k_dsa_finish11<<<1, 256, 0, stream>>>(score_scratch, topk, g_meta, topk_out, g_cand);
+        const int hist_stride_d = 2052 + max_kv;
+        k_dsa_hist11<<<dim3(nb, 1), 256, 0, stream>>>(score_scratch, max_kv, g_hist, max_kv, hist_stride_d, pos_start);
+        k_dsa_find_bin11<<<dim3(1, 1), 256, 0, stream>>>(g_hist, hist_stride_d, topk);
+        k_dsa_emit11<<<dim3(nb, 1), 256, 0, stream>>>(score_scratch, max_kv, pos_start, topk, g_hist, hist_stride_d, max_kv, topk_out);
+        k_dsa_finish11<<<dim3(1, 1), 256, 0, stream>>>(score_scratch, topk, g_hist, hist_stride_d, max_kv, topk_out);
     } else {
         k_dsa_radix_topk<<<T, 256, 0, stream>>>(
             score_scratch, max_kv, topk_out, pos_start, topk);
