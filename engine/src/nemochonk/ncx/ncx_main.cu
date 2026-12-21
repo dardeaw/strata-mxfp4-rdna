@@ -2059,6 +2059,7 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
     nc_kv_cache_append(d_dsa_k, d_dsa_v, d.kc, d.vc, p0, T, ATT_HD, st, NcKvType::BF16);
     nc_layernorm_bf16(d_idx_k, d.kn_w, d.kn_b, d_idx_kn, T, IDX_HD, DSA_EPS, st);
     nc_idx_k_cache_append(d_idx_kn, d.ikc, p0, T, IDX_HD, st);
+    pmark("dsa_idx");  // prof split (mixer_dsa sub-segments): everything above = DSA in-projections + KV append
     const int32_t* sparse = nullptr;
     if (p0 + T > DSA_TOPK) {
         nc_bf16_linear(cb, d_normed, d.idx_wp, d_idx_w, T, IDX_HEADS, H, st);
@@ -2075,6 +2076,7 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
         if (!det_topk) ncx::launch_sort_topk_rows(d_idx_topk, T, DSA_TOPK, st);  // nc-fastmtp: a fixed key order, so the bits do not depend on thread timing or the window
         sparse = d_idx_topk;
     }
+    pmark("dsa_mqa");  // prof split: everything above this mark since dsa_idx = indexer
     if (sub_cb) { sub_cb("dsa_q", d_dsa_q, (size_t)T * ATT_HEADS * ATT_HD * 2); sub_cb("idx_scoresW", d_idx_w, (size_t)T * IDX_HEADS * 2); if (sparse) { sub_cb("idx_topk", d_idx_topk, (size_t)T * DSA_TOPK * 4); } }
     nc_mqa_attention(d_dsa_q, d.kc, d.vc, sparse, DSA_TOPK, d_dsa_o, d_split_o, d_split_ml, p0, T, ATT_HEADS, ATT_HD, st, nullptr,
                      NcKvType::BF16, nc_device_sm_version(0) >= 80);  // tiled cp.async+mma MQA prefill is sm_80+ only

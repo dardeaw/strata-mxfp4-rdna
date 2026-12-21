@@ -3620,6 +3620,125 @@ __global__ void k_mqa_attn_tiled_tc(const __nv_bfloat16* __restrict__ q,
 #endif
 }
 
+// HIP gfx12 WMMA tiled MQA prefill (sparse, BF16 KV, hd=256): the gfx12 analogue of
+// k_mqa_attn_tiled_tc above (which is mma.sync/cp.async PTX, CUDA-only). One warp per token
+// (NW warps cover 16*NW heads); K/V tiles of 16 positions staged in shared; QK^T and PV run
+// on wmma_f32_16x16x16_bf16; probabilities go through shared (hi+lo BF16 split, as the CUDA
+// version) so no warp-shuffle transpose is needed. Falls back to k_mqa_attn_mqa16 elsewhere.
+#if defined(STRATA_USE_HIP)
+typedef _Float16 nc_mqa_bf8 __attribute__((ext_vector_type(8)));
+typedef float nc_mqa_f8 __attribute__((ext_vector_type(8)));
+__device__ __forceinline__ nc_mqa_f8 nc_mqa_wmma(const nc_mqa_bf8& a, const nc_mqa_bf8& b, const nc_mqa_f8& c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
+}
+template <int NW>
+__global__ void __launch_bounds__(NW * 32) k_mqa_attn_wmma(const __nv_bfloat16* __restrict__ q,
+                                                           const __nv_bfloat16* __restrict__ k,
+                                                           const __nv_bfloat16* __restrict__ v,
+                                                           const int32_t* __restrict__ idx,
+                                                           int top,
+                                                           __nv_bfloat16* __restrict__ o,
+                                                           int pos, int H, int T) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+    constexpr int HD = 256;
+    __shared__ __align__(16) __nv_bfloat16 smK[16][264];
+    __shared__ __align__(16) __nv_bfloat16 smV[16][264];
+    __shared__ float smP[NW][16][18];
+    const int tid = threadIdx.x;
+    const int w = tid >> 5, lane = tid & 31;
+    const int hh = lane >> 4, n = lane & 15;  // WMMA frag: A row = n, k = 8*hh+i; C: row = 8*hh+i, col = n
+    const int tok = blockIdx.x;
+    const __nv_bfloat16* q_tok = q + (int64_t)tok * H * HD;
+    const int32_t* idx_row = idx + (int64_t)tok * top;
+    float m[8], s[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) { m[i] = -FLT_MAX; s[i] = 0.f; }
+    float acc[16][8];
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) for (int i = 0; i < 8; ++i) acc[j][i] = 0.f;
+
+    for (int tile = 0; tile < top; tile += 16) {
+        // stage K/V tile (16 positions x 256 dims) cooperatively: uint4 units
+        for (int j = tid; j < 16 * 32; j += NW * 32) {
+            const int r = j >> 5, c8 = j & 31;
+            const int p = (tile + r < top) ? idx_row[tile + r] : -1;
+            if (p >= 0) {
+                *reinterpret_cast<uint4*>(&smK[r][c8 * 8]) = *reinterpret_cast<const uint4*>(k + (int64_t)p * HD + c8 * 8);
+                *reinterpret_cast<uint4*>(&smV[r][c8 * 8]) = *reinterpret_cast<const uint4*>(v + (int64_t)p * HD + c8 * 8);
+            }
+        }
+        __syncthreads();
+        // QK^T: C[i] = score(head = w*16 + 8*hh + i, pos = tile + sub*16 + n)
+        nc_mqa_f8 c8 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        #pragma unroll
+        for (int d0 = 0; d0 < HD; d0 += 16) {
+            const nc_mqa_bf8 af = *reinterpret_cast<const nc_mqa_bf8*>(q_tok + (int64_t)(w * 16 + n) * HD + d0 + 8 * hh);
+            const nc_mqa_bf8 bf = *reinterpret_cast<const nc_mqa_bf8*>(&smK[n][d0 + 8 * hh]);
+            c8 = nc_mqa_wmma(af, bf, c8);
+        }
+        // online softmax per head (heads 8*hh+i live on this lane's C elements; reduce over n)
+        float alpha[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int p = tile + n;
+            float x = (p < top && idx_row[p] >= 0) ? c8[i] * 0.0625f : -FLT_MAX;
+            c8[i] = x;
+            #pragma unroll
+            for (int mask = 1; mask < 16; mask <<= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, mask));
+            const float nm = fmaxf(m[i], x);
+            alpha[i] = (m[i] == -FLT_MAX) ? 0.f : __expf(m[i] - nm);
+            m[i] = nm;
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float p = (c8[i] == -FLT_MAX) ? 0.f : __expf(c8[i] - m[i]);
+            c8[i] = p;
+            #pragma unroll
+            for (int mask = 1; mask < 16; mask <<= 1) p += __shfl_xor_sync(0xffffffffu, p, mask);
+            s[i] = fmaf(s[i], alpha[i], p);
+            smP[w][8 * hh + i][n] = c8[i];
+        }
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) for (int i = 0; i < 8; ++i) acc[j][i] *= alpha[i];
+        __syncthreads();  // smP ready
+        // PV: A = P (hi+lo BF16), B = V tile; acc[j] covers dims [16j, 16j+16)
+        nc_mqa_bf8 af_hi, af_lo;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float p = smP[w][n][8 * hh + i];
+            const __nv_bfloat16 h = nc_f32_to_bf16_dev(p);
+            af_hi[i] = *reinterpret_cast<const _Float16*>(&h);
+            const __nv_bfloat16 lo_v = nc_f32_to_bf16_dev(p - nc_bf16_to_f32_dev(h));
+            af_lo[i] = *reinterpret_cast<const _Float16*>(&lo_v);
+        }
+        #pragma unroll
+        for (int dt = 0; dt < 16; ++dt) {
+            nc_mqa_bf8 bf;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) bf[i] = *reinterpret_cast<const _Float16*>(&smV[8 * hh + i][dt * 16 + n]);
+            nc_mqa_f8 a0 = {acc[dt][0], acc[dt][1], acc[dt][2], acc[dt][3], acc[dt][4], acc[dt][5], acc[dt][6], acc[dt][7]};
+            a0 = nc_mqa_wmma(af_hi, bf, a0);
+            a0 = nc_mqa_wmma(af_lo, bf, a0);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) acc[dt][i] = a0[i];
+        }
+        __syncthreads();  // smK/smV free for the next tile
+    }
+    // epilogue: out[head = w*16 + 8*hh + i][dim = dt*16 + n] = acc[dt][i] / s[i]
+    #pragma unroll
+    for (int dt = 0; dt < 16; ++dt) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int head = w * 16 + 8 * hh + i;
+            const float y = (s[i] > 0.f) ? (acc[dt][i] / s[i]) : 0.f;
+            o[((int64_t)tok * H + head) * HD + dt * 16 + n] = nc_f32_to_bf16_dev(y);
+        }
+    }
+#endif  // __HIP_DEVICE_COMPILE__ && __GFX12__
+    (void)pos; (void)T;
+}
+#endif  // STRATA_USE_HIP
+
 void nc_mqa_attention(const __nv_bfloat16* q,
                       const void* k_cache, const void* v_cache,
                       const int32_t* sparse_idx, int topk,
@@ -3659,6 +3778,20 @@ void nc_mqa_attention(const __nv_bfloat16* q,
     }
 #else
     (void)use_tc;
+    if (use_tc && kv_type == NcKvType::BF16 && sparse_idx && head_dim == 256 && T >= 32 &&
+        (n_heads == 16 || n_heads == 32) && out_act_q8 == nullptr && !std::getenv("NCX_NO_WMMA_MQA") &&
+        nc_device_sm_version(0) >= 120) {  // gfx12 only: the WMMA kernel body is compiled for __GFX12__
+        if (n_heads == 16) {
+            k_mqa_attn_wmma<1><<<T, 32, 0, stream>>>(q, static_cast<const __nv_bfloat16*>(k_cache),
+                                                     static_cast<const __nv_bfloat16*>(v_cache),
+                                                     sparse_idx, topk, out, pos_start, n_heads, T);
+        } else {
+            k_mqa_attn_wmma<2><<<T, 64, 0, stream>>>(q, static_cast<const __nv_bfloat16*>(k_cache),
+                                                     static_cast<const __nv_bfloat16*>(v_cache),
+                                                     sparse_idx, topk, out, pos_start, n_heads, T);
+        }
+        return;
+    }
 #endif
     if (head_dim == 256 && (n_heads & 15) == 0) {
         int n_splits = 1;
