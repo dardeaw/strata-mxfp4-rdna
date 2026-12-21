@@ -808,7 +808,11 @@ struct Engine {
         }
         if (want_hist) state += ngdp * (double)HIST_SLOTS * ((double)(DQ + DK + DV) * 3 * 2 + (double)GDP_HEADS * GDP_V * GDP_QK * 4);  // nc-fastmtp: verify-window state history
         state += ngdp * ((double)(DQ + DK + DV) * 3 * 2 + (double)GDP_HEADS * GDP_V * GDP_QK * 4);
-        if (!std::getenv("NCX_ELASTIC_KV")) state += ndsa * (double)max_ctx * (ATT_HD + ATT_HD + IDX_HD) * 2;  // elastic KV is mapped as the context grows
+        bool elastic_will_use = false;
+#if defined(STRATA_USE_HIP)
+        { const char* ek = std::getenv("NCX_ELASTIC_KV"); elastic_will_use = (ek != nullptr && ek[0] == '1') && ncx::ElasticBuf::supported(0); }
+#endif
+        if (!elastic_will_use) state += ndsa * (double)max_ctx * (ATT_HD + ATT_HD + IDX_HD) * 2;  // elastic KV is mapped as the context grows (only when VMM actually engages; on this ROCm it falls back to plain, and the pool must not spend the KV space)
         const double T = Tmax;
         double sc = 0;
         sc += T * R * H * 4 + T * 4;
