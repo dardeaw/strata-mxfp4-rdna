@@ -337,8 +337,11 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
             }
             k_group_act16_prep<<<np, 192, 0, st>>>(tab, d_ids, g_gs.order, sc.z, K10, g_act16);
             static const bool grp_persist = std::getenv("NCX_GRP_PERSIST") != nullptr;
+            static const bool grp_stage = std::getenv("NCX_GRP_STAGE_W1") != nullptr || std::getenv("NCX_GRP_STAGE") != nullptr;
             static int* g_pcounter = nullptr;
-            if (grp_persist) {
+            if (grp_stage) {
+                k_expert_w1_w56s<<<dim3(4096 / 256, need2), 512, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, g_act16, e8p, K10, sc.h);
+            } else if (grp_persist) {
                 if (!g_pcounter && cudaMalloc(&g_pcounter, sizeof(int)) != cudaSuccess) { cudaGetLastError(); return false; }
                 cudaMemsetAsync(g_pcounter, 0, sizeof(int), st);
                 k_expert_w1_w56p<<<dim3(64, 1), 512, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, g_act16, e8p, K10, sc.h, g_pcounter);  // flat persistent grid; work unit = item x row-block(16)
@@ -361,8 +364,11 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
     k_expert_act16<<<dim3(4096 / 128, np), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, reinterpret_cast<_Float16*>(sc.a));
     {
         static const bool grp_persist2 = std::getenv("NCX_GRP_PERSIST") != nullptr;
+        static const bool grp_stage2 = std::getenv("NCX_GRP_STAGE_W2") != nullptr || std::getenv("NCX_GRP_STAGE") != nullptr;
         static int* g_pcounter2 = nullptr;
-        if (grp_persist2) {
+        if (grp_stage2) {
+            k_expert_w2_w56s<<<dim3(768 / 256, need2), 512, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, reinterpret_cast<const _Float16*>(sc.a), e8p, sc.y);
+        } else if (grp_persist2) {
             if (!g_pcounter2 && cudaMalloc(&g_pcounter2, sizeof(int)) != cudaSuccess) { cudaGetLastError(); return false; }
             cudaMemsetAsync(g_pcounter2, 0, sizeof(int), st);
             k_expert_w2_w56p<<<dim3(66, 1), 512, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, reinterpret_cast<const _Float16*>(sc.a), e8p, sc.y, g_pcounter2);  // flat persistent grid; work unit = item x row-block(3)
