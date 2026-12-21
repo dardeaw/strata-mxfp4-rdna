@@ -277,11 +277,11 @@ __global__ void __launch_bounds__(512, 1) k_expert_w1_w56(const ExpDesc* __restr
 #endif
 }
 
-// W2 (56-pair, smem-staged pair-tiles): same reuse structure; activations staged from sc.a
-// (fp32, by pair id) and converted to fp16 in smem, 16 rows x 128 cols per stage.
+// W2 (56-pair, smem-staged pair-tiles): same reuse structure; activations staged from the fp16
+// act buffer (by pair id), 16 rows x 128 cols per stage.
 __global__ void __launch_bounds__(512, 1) k_expert_w2_w56(const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
                                                           const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
-                                                          const float* __restrict__ abuf, const uint8_t* __restrict__ e8p, float* __restrict__ y) {
+                                                          const _Float16* __restrict__ abuf, const uint8_t* __restrict__ e8p, float* __restrict__ y) {
 #if defined(NCX_HAVE_WMMA)
     constexpr int ROWS = 768, COLS = 4096;
     constexpr int XST = 136;
@@ -319,18 +319,11 @@ __global__ void __launch_bounds__(512, 1) k_expert_w2_w56(const ExpDesc* __restr
                 #pragma unroll
                 for (int pt = 0; pt < 4; ++pt) {
                     for (int idx = threadIdx.x; idx < 256; idx += blockDim.x) {
-                        const int srow = idx >> 4, sc8 = idx & 15;  // 16 rows x 128 cols: 8 floats (2x float4) per unit
+                        const int srow = idx >> 4, sc8 = idx & 15;  // 16 rows x 128 cols as uint4s (8 fp16 each)
                         const int arow = pt * 16 + srow;
-                        float w[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-                        if (arow < cnt) {
-                            const float* ap = abuf + (size_t)order[s0 + arow] * COLS + kt * 1024 + sl * 256 + kg * 128 + sc8 * 8;
-                            const float4 v0 = *reinterpret_cast<const float4*>(ap);
-                            const float4 v1 = *reinterpret_cast<const float4*>(ap + 4);
-                            w[0] = v0.x; w[1] = v0.y; w[2] = v0.z; w[3] = v0.w;
-                            w[4] = v1.x; w[5] = v1.y; w[6] = v1.z; w[7] = v1.w;
-                        }
-                        _Float16* xp = &xs[srow][sc8 * 8];
-                        for (int j = 0; j < 8; ++j) xp[j] = (_Float16)w[j];
+                        uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                        if (arow < cnt) v = *reinterpret_cast<const uint4*>(abuf + (size_t)order[s0 + arow] * COLS + kt * 1024 + sl * 256 + kg * 128 + sc8 * 8);
+                        *reinterpret_cast<uint4*>(&xs[srow][sc8 * 8]) = v;
                     }
                     __syncthreads();
                     #pragma unroll
@@ -352,6 +345,26 @@ __global__ void __launch_bounds__(512, 1) k_expert_w2_w56(const ExpDesc* __restr
         }
     }
 #endif
+}
+
+// act output in fp16 (same math as k_expert_act, including the flags&2 FWHT128): the grouped
+// W2 reads activations from global memory, so fp16 halves that traffic vs the fp32 sc.a buffer.
+__global__ void __launch_bounds__(128) k_expert_act16(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
+                                                      const float* __restrict__ h, float clamp_scale, _Float16* __restrict__ a) {
+    __shared__ float s[128];
+    const int p = pl ? pl[blockIdx.y] : blockIdx.y;
+    const int tid = threadIdx.x;
+    const bool fw = (tab[ids[p]].flags & 2) != 0;
+    const int cb = blockIdx.x * 128;
+    float v = act_relu2(h[(size_t)p * 4096 + cb + tid], clamp_scale);
+    if (fw) {
+        s[tid] = v;
+        __syncthreads();
+        fwht128_smem(s, tid);
+        v = s[tid];
+        __syncthreads();
+    }
+    a[(size_t)p * 4096 + cb + tid] = (_Float16)v;
 }
 
 // ---- INT8 dp4a grouped W1 (HIP port of ncx_expert_grouped_i8.inc's k_i8_w1 math) ----
