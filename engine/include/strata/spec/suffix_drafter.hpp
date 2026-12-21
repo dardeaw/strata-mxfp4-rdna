@@ -44,6 +44,13 @@ public:
     /// set_consensus / set_numeric from STRATA_SUFFIX_CONS / STRATA_SUFFIX_DIGIT0 when they are set (the GGUF engine's drafters)
     void configure_from_env();
 
+    /// Fork stub (upstream adaptive draft stats): the fork spec snapshot has no acceptance
+    /// adaptation state, so observing an outcome is a no-op. TODO(convergence): sync the
+    /// upstream spec layer (suffix_drafter +2216 lines upstream) as one reviewed change.
+    void observe(int proposed, int accepted, int source_override = -1) {
+        (void)proposed; (void)accepted; (void)source_override;
+    }
+
     /// Write up to `max_k` proposed next tokens to `out`; returns how many (0 = no match of at least min_match).
     int propose(int max_k, int32_t* out);
 

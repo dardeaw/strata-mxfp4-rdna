@@ -1254,3 +1254,21 @@ def ram_reserve_args(build=None, backend=None, mib=None) -> list[str]:
 def ram_reserve_hint(profile) -> str:
     """The words under a Computer use button for a Qwen4 model."""
     return RAM_RESERVE_PERFORMANCE_HINT if str(profile or "").lower() == "performance" else RAM_RESERVE_WORK_HINT
+
+
+# Fork stubs for upstream (0.2.34+) macOS/NVIDIA-fast helpers called by the merged serve/server.py.
+# This fork has no Metal qwen4 engine packaging and no nv-fast defaults injection (its run configs
+# carry their own env/args), so every helper reports the feature absent.
+NV_FAST_DEFAULTS = ()
+
+
+def mac_qwen4_start(cfg=None, *, platform_name=None) -> bool:
+    return False
+
+
+def kqp_metal_state(cfg=None, *, env=None, components=None, platform_name=None) -> str:
+    return "off"
+
+
+def mac_slots_max(cfg=None, args=None, *, ram_gb=None):
+    return None
