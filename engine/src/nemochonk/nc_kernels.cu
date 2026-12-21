@@ -2954,6 +2954,60 @@ k_dsa_indexer_scores_vec(const __nv_bfloat16* __restrict__ q_idx,
     }
 }
 
+#if defined(STRATA_USE_HIP)
+// HIP WMMA indexer scorer (gfx12): scores[t][j] = sum_h w[t,h] * relu(q[t,h] . k[j]) * w_scale
+// for j <= pos_start + t, tiled 32 tokens x 32 positions per block (2x2 warp tiles).
+typedef _Float16 nc_idx_bf8 __attribute__((ext_vector_type(8)));
+typedef float nc_idx_f8 __attribute__((ext_vector_type(8)));
+__device__ __forceinline__ nc_idx_f8 nc_idx_wmma(const nc_idx_bf8& a, const nc_idx_bf8& b, const nc_idx_f8& c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
+}
+__global__ void __launch_bounds__(128) k_dsa_indexer_scores_wmma(const __nv_bfloat16* __restrict__ q_idx,
+                                                                 const __nv_bfloat16* __restrict__ w_idx,
+                                                                 const __nv_bfloat16* __restrict__ idx_k_cache,
+                                                                 float* __restrict__ scores,
+                                                                 int pos_start, int T, int score_stride, int idx_heads, float w_scale) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+    __shared__ __align__(16) __nv_bfloat16 smK[32][136];
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int hh = lane >> 4, n = lane & 15;
+    const int tok0 = blockIdx.y * 32 + (warp >> 1) * 16;
+    const int pos0 = blockIdx.x * 32 + (warp & 1) * 16;
+    for (int i = tid; i < 32 * 16; i += 128) {
+        const int r = i >> 4, c8 = i & 15;
+        const int p = pos0 + r;
+        if (p < pos_start + T) *reinterpret_cast<uint4*>(&smK[r][c8 * 8]) = *reinterpret_cast<const uint4*>(idx_k_cache + (int64_t)p * 128 + c8 * 8);
+    }
+    __syncthreads();
+    nc_idx_f8 accS = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    const int my_tok_base = tok0 + 8 * hh;  // C frag rows: tok = my_tok_base + i, col = pos0 + (warp&1)*16 + n
+    for (int h = 0; h < idx_heads; ++h) {
+        nc_idx_f8 c = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        #pragma unroll
+        for (int d0 = 0; d0 < 128; d0 += 16) {
+            const nc_idx_bf8 af = *reinterpret_cast<const nc_idx_bf8*>(q_idx + ((int64_t)(tok0 + n) * idx_heads + h) * 128 + d0 + 8 * hh);
+            const nc_idx_bf8 bf = *reinterpret_cast<const nc_idx_bf8*>(&smK[(warp & 1) * 16 + n][d0 + 8 * hh]);
+            c = nc_idx_wmma(af, bf, c);
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float wgt = nc_bf16_to_f32_dev(w_idx[(int64_t)(my_tok_base + i) * idx_heads + h]) * w_scale;
+            accS[i] = fmaf(fmaxf(c[i], 0.f), wgt, accS[i]);
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int tk = my_tok_base + i;
+        const int p = pos0 + (warp & 1) * 16 + n;
+        if (tk < T && p <= pos_start + tk) scores[(int64_t)tk * score_stride + p] = accS[i];
+    }
+#else
+    (void)q_idx; (void)w_idx; (void)idx_k_cache; (void)scores; (void)pos_start; (void)T; (void)score_stride; (void)idx_heads; (void)w_scale;
+#endif
+}
+#endif  // STRATA_USE_HIP
+
 // Tensor Core (sm_80+/sm_89/sm_120a) DSA Lightning Indexer prefill scorer:
 // 32 query tokens x 32 keys per CTA (64 threads = 2 warps), 32x less K-cache DRAM traffic + BF16 WMMA TC.
 __global__ void __launch_bounds__(64, 8)
@@ -3282,12 +3336,23 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
     } else
 #else
     (void)use_tc;
+#if defined(__GFX12__)
+    if (use_tc && idx_dim == 128 && idx_heads <= 8 && !std::getenv("NCX_NO_WMMA_IDX") && nc_device_sm_version(0) >= 120) {
+        dim3 grid_w((max_kv + 31) / 32, (T + 31) / 32);
+        k_dsa_indexer_scores_wmma<<<grid_w, 128, 0, stream>>>(
+            q_idx, w_idx, idx_k_cache, score_scratch, pos_start, T, max_kv, idx_heads, w_scale);
+        if (scores_only) return;
+        // fall through to topk selection below (scores are in score_scratch)
+        goto indexer_topk;
+    }
+#endif
 #endif
     {
         dim3 grid((max_kv + 7) / 8, T);
         k_dsa_indexer_scores_vec<<<grid, 128, 0, stream>>>(
             q_idx, w_idx, idx_k_cache, score_scratch, pos_start, max_kv, idx_heads, w_scale);
     }
+indexer_topk:
 
     if (scores_only) return;
     if (T == 1 && max_kv > 8192 && max_kv > topk && topk_scratch != nullptr) {
