@@ -56,35 +56,35 @@ Agent tool-call suite (8 tasks, `bench_protocol.py`): 8/8 passed,
 
 Concurrent decode (coding prompts, 384 tok/stream, aggregate tokens/s): c1 123.4, c2 124.0, c4 164.3, c8 166.5 — the ceiling is ~165 tok/s at 4+ streams; beyond `--batch 4` it is queueing, not parallelism.
 
-## Results — NemoChonk-Nano-95B-A7B (`v0.7.9`, RX 9070 16 GB)
+## Results — NemoChonk-Nano-95B-A7B (`v0.7.10`, RX 9070 16 GB)
 
-Mistral 5 NemoChonk support (upstream `strata-nemochonk` engine, PR #10138) merged into this fork on `feat/mistral5-nemochonk-nano` (PR #1), including the fork's ncx engine work, mixed-batch serve slots and KV quantization (`bf16|q8_0|q4_0`). Three silent-launch bugs found during bring-up are fixed in `v0.7.9`: the gfx12 WMMA indexer scorer was never dispatched on HIP (`__GFX12__` is a device-pass-only macro in a host function) and had two indexing bugs; the fused GDP WY gram kernel exceeded the gfx1201 LDS limit (and computed the transposed gram); the HIP grouped-expert kernels exceeded LDS and only computed the first 16 pairs per work item. `nc_unit_test` is fully green again (62 checks). Until the ncx grouped path regains its 56-pair weight reuse within the LDS budget (register-held pair tiles), production serving on the RX 9070 uses the nc engine with the UD-Q4_K_XL GGUF below.
+Mistral 5 NemoChonk support (upstream `strata-nemochonk` engine, PR #10138) merged into this fork on `feat/mistral5-nemochonk-nano` (PR #1), including the fork's ncx engine work, mixed-batch serve slots and KV quantization (`bf16|q8_0|q4_0`). Three silent-launch bugs found during bring-up are fixed since `v0.7.9`: the gfx12 WMMA indexer scorer was never dispatched on HIP (`__GFX12__` is a device-pass-only macro in a host function) and had two indexing bugs; the fused GDP WY gram kernel exceeded the gfx1201 LDS limit (and computed the transposed gram); the HIP grouped-expert kernels exceeded LDS and only computed the first 16 pairs per work item. `v0.7.10` restores 56-pair weight reuse on HIP within the LDS budget — B fragments decoded once per k-tile and reused across four register-held pair-tiles, activations read from global memory — and turns GDP WY off on RDNA4 (re-measured at 3.06 ms/token vs ~0.05 for the recurrence once the kernels actually launch). `nc_unit_test` is fully green (62 checks).
 
-Measured with `bench_protocol.py` (prefill ladder + decode scenarios, cold KV) on the production server (`strata-nemochonk --model UD-Q4_K_XL-00001-of-00002.gguf --ctx 131072 --kv q8_0 --mtp-gguf mtp-...-Q8_0.gguf --mtp-depth 2`, chars/token 5.069), engine v0.7.9, 2026-12-21.
+Measured with `bench_protocol.py` (prefill ladder + decode scenarios, cold KV) on the production server (ncx engine, Compact `.strata` pack, `--ctx 131072 --vram-reserve-mib 1024`, chars/token 5.069), engine v0.7.10, 2026-12-21. Each ladder rung uses a distinct corpus, so the expert pool is cold for every rung; a first-request 32K prompt on a freshly seeded pool measures 1641 tok/s through the same server, and direct `ncx bench` (warm pool) reaches 1763 tok/s at 32K.
 
 Prefill (cold KV, `timings.prompt_per_second`):
 
 | Length | Tokens | Speed | Wall |
 |---:|---:|---:|---:|
-| 2K | 2,047 | **404.8 tok/s** | 5.1 s |
-| 4K | 4,054 | **416.8 tok/s** | 9.8 s |
-| 8K | 8,202 | **409.3 tok/s** | 20.1 s |
-| 16K | 16,263 | **410.9 tok/s** | 39.6 s |
-| 32K | 32,508 | **406.0 tok/s** | 80.1 s |
-| 64K | 65,136 | **395.0 tok/s** | 165.0 s |
+| 2K | 2,050 | **963.9 tok/s** | 2.2 s |
+| 4K | 4,054 | **987.4 tok/s** | 4.2 s |
+| 8K | 8,203 | **951.6 tok/s** | 8.6 s |
+| 16K | 16,263 | **985.8 tok/s** | 16.6 s |
+| 32K | 32,510 | **980.8 tok/s** | 33.2 s |
+| 64K | 65,139 | **1,005.5 tok/s** | 64.9 s |
 
-Decode (`timings.predicted_per_second`, MTP acceptance in parentheses):
+Decode (`timings.predicted_per_second`; no draft model loaded in this configuration):
 
-| Scenario | Speed | Accept |
-|---|---:|---:|
-| `prose` | **58.0 tok/s** | 39.7% |
-| `fib` | **62.7 tok/s** | 73.6% |
-| `json` | **59.0 tok/s** | 59.0% |
-| `code` | **74.6 tok/s** | 75.5% |
-| `repeat` | **113.7 tok/s** | 100.0% |
+| Scenario | Speed |
+|---|---:|
+| `prose` | **51.5 tok/s** |
+| `fib` | **49.2 tok/s** |
+| `json` | **52.0 tok/s** |
+| `code` | **52.3 tok/s** |
+| `repeat` | **126.0 tok/s** |
 
 Agent tool-call suite (8 tasks, `bench_protocol.py`): 8/8 passed,
-68.7-92.9 tok/s.
+43.3-58.4 tok/s. (The nc engine with the UD-Q4_K_XL GGUF measured 395-417 tok/s prefill / 58-114 tok/s decode with MTP in `v0.7.9`; it remains available as the alternative engine.)
 
 ## Quick Build & Run
 
