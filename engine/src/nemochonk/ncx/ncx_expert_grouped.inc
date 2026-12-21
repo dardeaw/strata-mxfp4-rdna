@@ -336,7 +336,7 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
                 if (cudaMalloc(&g_act16, (size_t)g_act16_cap * 768 * sizeof(_Float16)) != cudaSuccess) { cudaGetLastError(); g_act16 = nullptr; g_act16_cap = 0; return false; }
             }
             k_group_act16_prep<<<np, 192, 0, st>>>(tab, d_ids, g_gs.order, sc.z, K10, g_act16);
-            k_expert_w1_w56<<<dim3(4096 / 128, need2), 256, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, g_act16, e8p, K10, sc.h);
+            k_expert_w1_w56<<<dim3(4096 / 256, need2), 512, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, g_act16, e8p, K10, sc.h);
             if (cudaGetLastError() != cudaSuccess) return false;  // launch failed: caller falls back to the per-pair path
         }
     }
@@ -351,7 +351,7 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
     k_expert_w2_m<<<dim3(768 / 64, need2), 256, smem2, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.a, e8p, sc.y, bw ? 1 : 0);
 #else
     k_expert_act<<<dim3(4096 / 128, np), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.a);
-    k_expert_w2_w56<<<dim3(768 / 128, need2), 256, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.a, e8p, sc.y);
+    k_expert_w2_w56<<<dim3(768 / 256, need2), 512, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.a, e8p, sc.y);
     if (cudaGetLastError() != cudaSuccess) return false;  // launch failed: caller falls back to the per-pair path
 #endif
     if (g_probe) g_probe("x_w2");

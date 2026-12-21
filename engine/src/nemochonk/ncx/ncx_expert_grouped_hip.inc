@@ -209,30 +209,31 @@ __device__ __forceinline__ ncx_frag ncx_load_a_g16(const _Float16* base, int aro
 }
 #endif  // NCX_HAVE_WMMA
 
-// W1 (56-pair): h[p][r] = dot(row r of w1 (4096 x 768), act16_p); grid (4096 / 128, work items)
-__global__ void __launch_bounds__(256, 2) k_expert_w1_w56(const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
+// W1 (56-pair, smem-staged pair-tiles): B fragments for a k-tile are decoded once into registers
+// and reused across the 4 pair-tiles; each pair-tile's activations are staged coalesced into smem
+// (16 x 128 fp16 = 4 KiB) instead of scattered global fragment loads.
+__global__ void __launch_bounds__(512, 1) k_expert_w1_w56(const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
                                                           const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
                                                           const _Float16* __restrict__ act16, const uint8_t* __restrict__ e8p, int K10,
                                                           float* __restrict__ h) {
 #if defined(NCX_HAVE_WMMA)
     constexpr int ROWS = 4096, COLS = 768;
+    constexpr int XST = 136;
+    __shared__ __align__(16) _Float16 xs[16][XST];
     const int it = blockIdx.y;
     if (it >= *ng) return;
     const int cnt = wl_c[it], s0 = wl_s[it];
     const ExpDesc d = tab[wl_e[it]];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, n = lane & 15, hh = lane >> 4;
-    const int r0 = blockIdx.x * 128 + warp * 16;
+    const int r0 = blockIdx.x * 256 + warp * 16;
     const int row = r0 + n;
-    const _Float16* act_item = act16 + (size_t)s0 * COLS;
     ncx_f8 acc[4];
     #pragma unroll
     for (int pt = 0; pt < 4; ++pt)
         #pragma unroll
         for (int i = 0; i < 8; ++i) acc[pt][i] = 0.f;
-    #pragma unroll 1
-    for (int sbi = 0; sbi < COLS / 256; ++sbi) {
-        #pragma unroll 1
-        for (int kg = 0; kg < 2; ++kg) {  // 8 tiles (128 k) per pass
+        for (int sbi = 0; sbi < COLS / 256; ++sbi) {
+                for (int kg = 0; kg < 2; ++kg) {  // 8 tiles (128 k) per pass
             SbRaw rr[8 * NCX_CPT];
             #pragma unroll
             for (int t = 0; t < 8; ++t)
@@ -240,26 +241,28 @@ __global__ void __launch_bounds__(256, 2) k_expert_w1_w56(const ExpDesc* __restr
                 for (int u = 0; u < NCX_CPT; ++u) sb_load1(d.c1, d.base, ROWS, COLS, row, sbi, 16 * kg + 2 * t + (NCX_CPT == 1 ? hh : u), rr[t * NCX_CPT + u]);
             #pragma unroll
             for (int i = 0; i < 8 * NCX_CPT; ++i) sb_load2(d.c1, rr[i], e8p);
+            ncx_frag bf[8];
             #pragma unroll
             for (int t = 0; t < 8; ++t) {
-                ncx_frag b;
                 #pragma unroll
-                for (int u = 0; u < NCX_CPT; ++u) { float w[8]; sb_decode8(d.c1, rr[t * NCX_CPT + u], w); ncx_pack8(b, 8 * u, w); }
-                #pragma unroll
-                for (int pt = 0; pt < 4; ++pt) {
-                    // WMMA is warp-collective: never skip it per-lane (rows >= cnt map to other
-                    // lanes' C elements via hh) -- feed a zero fragment instead; the epilogue
-                    // drops rows >= cnt.
-                    const int arow = pt * 16 + n;
-                    ncx_frag a;
-                    if (arow < cnt) {
-                        a = ncx_load_a_g16(act_item, arow, sbi * 256 + kg * 128 + 16 * t, hh);
-                    } else {
-                        #pragma unroll
-                        for (int j = 0; j < 8 * NCX_CPT; ++j) a[j] = (_Float16)0.f;
-                    }
-                    acc[pt] = ncx_wmma(a, b, acc[pt]);
+                for (int u = 0; u < NCX_CPT; ++u) { float w[8]; sb_decode8(d.c1, rr[t * NCX_CPT + u], w); ncx_pack8(bf[t], 8 * u, w); }
+            }
+            #pragma unroll
+            for (int pt = 0; pt < 4; ++pt) {
+                for (int idx = threadIdx.x; idx < 256; idx += blockDim.x) {
+                    const int srow = idx >> 4, sc4 = idx & 15;  // 16 rows x 128 cols as uint4s (8 halfs each)
+                    const int arow = pt * 16 + srow;
+                    uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                    if (arow < cnt) v = *reinterpret_cast<const uint4*>(act16 + (size_t)(s0 + arow) * COLS + sbi * 256 + kg * 128 + sc4 * 8);
+                    *reinterpret_cast<uint4*>(&xs[srow][sc4 * 8]) = v;
                 }
+                __syncthreads();
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    const ncx_frag a = ncx_load_a(&xs[0][0], XST, n, 16 * t, hh);
+                    acc[pt] = ncx_wmma(a, bf[t], acc[pt]);
+                }
+                __syncthreads();
             }
         }
     }
@@ -274,32 +277,32 @@ __global__ void __launch_bounds__(256, 2) k_expert_w1_w56(const ExpDesc* __restr
 #endif
 }
 
-// W2 (56-pair): y[p][r] = dot(row r of w2 (768 x 4096), a_p); grid (768 / 128, work items)
-__global__ void __launch_bounds__(256, 2) k_expert_w2_w56(const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
+// W2 (56-pair, smem-staged pair-tiles): same reuse structure; activations staged from sc.a
+// (fp32, by pair id) and converted to fp16 in smem, 16 rows x 128 cols per stage.
+__global__ void __launch_bounds__(512, 1) k_expert_w2_w56(const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
                                                           const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
                                                           const float* __restrict__ abuf, const uint8_t* __restrict__ e8p, float* __restrict__ y) {
 #if defined(NCX_HAVE_WMMA)
     constexpr int ROWS = 768, COLS = 4096;
+    constexpr int XST = 136;
+    __shared__ __align__(16) _Float16 xs[16][XST];
     const int it = blockIdx.y;
     if (it >= *ng) return;
     const int cnt = wl_c[it], s0 = wl_s[it];
     const ExpDesc d = tab[wl_e[it]];
     const uint8_t* base = d.base + d.w2off;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, n = lane & 15, hh = lane >> 4;
-    const int r0 = blockIdx.x * 128 + warp * 16;
+    const int r0 = blockIdx.x * 256 + warp * 16;
     const int row = r0 + n;
     ncx_f8 acc[4];
     #pragma unroll
     for (int pt = 0; pt < 4; ++pt)
         #pragma unroll
         for (int i = 0; i < 8; ++i) acc[pt][i] = 0.f;
-    #pragma unroll 1
-    for (int kt = 0; kt < COLS / 1024; ++kt) {
-        #pragma unroll 1
-        for (int sl = 0; sl < 4; ++sl) {
+        for (int kt = 0; kt < COLS / 1024; ++kt) {
+                for (int sl = 0; sl < 4; ++sl) {
             const int sbi = kt * 4 + sl;
-            #pragma unroll 1
-            for (int kg = 0; kg < 2; ++kg) {
+                        for (int kg = 0; kg < 2; ++kg) {
                 SbRaw rr[8 * NCX_CPT];
                 #pragma unroll
                 for (int t = 0; t < 8; ++t)
@@ -307,39 +310,35 @@ __global__ void __launch_bounds__(256, 2) k_expert_w2_w56(const ExpDesc* __restr
                     for (int u = 0; u < NCX_CPT; ++u) sb_load1(d.c2, base, ROWS, COLS, row, sbi, 16 * kg + 2 * t + (NCX_CPT == 1 ? hh : u), rr[t * NCX_CPT + u]);
                 #pragma unroll
                 for (int i = 0; i < 8 * NCX_CPT; ++i) sb_load2(d.c2, rr[i], e8p);
+                ncx_frag bf[8];
                 #pragma unroll
                 for (int t = 0; t < 8; ++t) {
-                    ncx_frag b;
                     #pragma unroll
-                    for (int u = 0; u < NCX_CPT; ++u) { float w[8]; sb_decode8(d.c2, rr[t * NCX_CPT + u], w); ncx_pack8(b, 8 * u, w); }
-                    #pragma unroll
-                    for (int pt = 0; pt < 4; ++pt) {
-                        const int arow = pt * 16 + n;
-                        ncx_frag a;
-                        #pragma unroll
-                        for (int j = 0; j < 8 * NCX_CPT; ++j) a[j] = (_Float16)0.f;  // zero frag for rows >= cnt (WMMA is warp-collective; see W1)
+                    for (int u = 0; u < NCX_CPT; ++u) { float w[8]; sb_decode8(d.c2, rr[t * NCX_CPT + u], w); ncx_pack8(bf[t], 8 * u, w); }
+                }
+                #pragma unroll
+                for (int pt = 0; pt < 4; ++pt) {
+                    for (int idx = threadIdx.x; idx < 256; idx += blockDim.x) {
+                        const int srow = idx >> 4, sc8 = idx & 15;  // 16 rows x 128 cols: 8 floats (2x float4) per unit
+                        const int arow = pt * 16 + srow;
+                        float w[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
                         if (arow < cnt) {
-                            const float* ap = abuf + (size_t)order[s0 + arow] * COLS + kt * 1024 + sl * 256 + kg * 128 + 16 * t;  // abuf is indexed by pair id, not by position in order[]
-                            if constexpr (NCX_CPT == 1) {
-                                float w[8];
-                                const float4 v0 = *reinterpret_cast<const float4*>(ap + 8 * hh);
-                                const float4 v1 = *reinterpret_cast<const float4*>(ap + 8 * hh + 4);
-                                w[0] = v0.x; w[1] = v0.y; w[2] = v0.z; w[3] = v0.w;
-                                w[4] = v1.x; w[5] = v1.y; w[6] = v1.z; w[7] = v1.w;
-                                ncx_pack8(a, 0, w);
-                            } else {
-                                float w[16];
-                                #pragma unroll
-                                for (int j = 0; j < 4; ++j) {
-                                    const float4 v = *reinterpret_cast<const float4*>(ap + 4 * j);
-                                    w[4 * j] = v.x; w[4 * j + 1] = v.y; w[4 * j + 2] = v.z; w[4 * j + 3] = v.w;
-                                }
-                                ncx_pack8(a, 0, *reinterpret_cast<const float (*)[8]>(w));
-                                ncx_pack8(a, 8, *reinterpret_cast<const float (*)[8]>(&w[8]));
-                            }
+                            const float* ap = abuf + (size_t)order[s0 + arow] * COLS + kt * 1024 + sl * 256 + kg * 128 + sc8 * 8;
+                            const float4 v0 = *reinterpret_cast<const float4*>(ap);
+                            const float4 v1 = *reinterpret_cast<const float4*>(ap + 4);
+                            w[0] = v0.x; w[1] = v0.y; w[2] = v0.z; w[3] = v0.w;
+                            w[4] = v1.x; w[5] = v1.y; w[6] = v1.z; w[7] = v1.w;
                         }
-                        acc[pt] = ncx_wmma(a, b, acc[pt]);
+                        _Float16* xp = &xs[srow][sc8 * 8];
+                        for (int j = 0; j < 8; ++j) xp[j] = (_Float16)w[j];
                     }
+                    __syncthreads();
+                    #pragma unroll
+                    for (int t = 0; t < 8; ++t) {
+                        const ncx_frag a = ncx_load_a(&xs[0][0], XST, n, 16 * t, hh);
+                        acc[pt] = ncx_wmma(a, bf[t], acc[pt]);
+                    }
+                    __syncthreads();
                 }
             }
         }
