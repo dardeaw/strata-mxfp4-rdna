@@ -1805,6 +1805,9 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     };
 #if !defined(STRATA_USE_HIP)
     if (pf_pipe) { pf_issue(); pf_issue(); }
+#else
+    static const bool pf_early = std::getenv("NCX_PF_EARLY") != nullptr;  // A/B: issue the first copy groups before the resident compute on HIP too
+    if (pf_pipe && pf_early) { pf_issue(); pf_issue(); }
 #endif
     // resident experts first: no copies
     if (!resident.empty()) {
@@ -1814,7 +1817,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         else run_group(resident);
     }
 #if defined(STRATA_USE_HIP)
-    if (pf_pipe) { pf_issue(); pf_issue(); }  // sp-hip: AMD launches the resident group first, then queues the first two copy groups (the E12 order, copies before the resident launch, cost the 7900 XT 21% of its 4K prefill)
+    if (pf_pipe && !pf_early) { pf_issue(); pf_issue(); }  // sp-hip: AMD launches the resident group first, then queues the first two copy groups (the E12 order, copies before the resident launch, cost the 7900 XT 21% of its 4K prefill)
 #endif
     // CPU experts: start them now so they run while the GPU works on the resident group and the promoted misses
     std::vector<ncx::NcxCpuExpertJob>& cjobs = pp.cjobs;
