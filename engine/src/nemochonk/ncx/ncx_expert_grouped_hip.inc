@@ -347,6 +347,163 @@ __global__ void __launch_bounds__(512, 1) k_expert_w2_w56(const ExpDesc* __restr
 #endif
 }
 
+// ---- Persistent variants (NCX_GRP_PERSIST=1): same bodies, (item x row-block) work units pulled from a global atomic queue by a fixed grid of blocks. ----
+// W1 (56-pair, smem-staged pair-tiles): B fragments for a k-tile are decoded once into registers
+// and reused across the 4 pair-tiles; each pair-tile's activations are staged coalesced into smem
+// (16 x 128 fp16 = 4 KiB) instead of scattered global fragment loads.
+__global__ void __launch_bounds__(512, 1) k_expert_w1_w56p(const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
+                                                          const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
+                                                          const _Float16* __restrict__ act16, const uint8_t* __restrict__ e8p, int K10,
+                                                          float* __restrict__ h, int* __restrict__ counter) {
+#if defined(NCX_HAVE_WMMA)
+    constexpr int ROWS = 4096, COLS = 768;
+    constexpr int XST = 136;
+    __shared__ __align__(16) _Float16 xs[16][XST];
+    __shared__ int s_w;
+    for (;;) {
+        if (threadIdx.x == 0) s_w = atomicAdd(counter, 1);
+        __syncthreads();
+        const int w_unit = s_w;
+        const int it = w_unit / 16;
+        if (it >= *ng) return;
+        const int rb = w_unit - it * 16;
+    const int cnt = wl_c[it], s0 = wl_s[it];
+    const ExpDesc d = tab[wl_e[it]];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, n = lane & 15, hh = lane >> 4;
+    const int r0 = rb * 256 + warp * 16;
+    const int row = r0 + n;
+    ncx_f8 acc[4];
+    #pragma unroll
+    for (int pt = 0; pt < 4; ++pt)
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) acc[pt][i] = 0.f;
+        for (int sbi = 0; sbi < COLS / 256; ++sbi) {
+                for (int kg = 0; kg < 2; ++kg) {  // 8 tiles (128 k) per pass
+            SbRaw rr[8 * NCX_CPT];
+            #pragma unroll
+            for (int t = 0; t < 8; ++t)
+                #pragma unroll
+                for (int u = 0; u < NCX_CPT; ++u) sb_load1(d.c1, d.base, ROWS, COLS, row, sbi, 16 * kg + 2 * t + (NCX_CPT == 1 ? hh : u), rr[t * NCX_CPT + u]);
+            #pragma unroll
+            for (int i = 0; i < 8 * NCX_CPT; ++i) sb_load2(d.c1, rr[i], e8p);
+            ncx_frag bf[8];
+            #pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                #pragma unroll
+                for (int u = 0; u < NCX_CPT; ++u) { float w[8]; sb_decode8(d.c1, rr[t * NCX_CPT + u], w); ncx_pack8(bf[t], 8 * u, w); }
+            }
+            #pragma unroll
+            for (int pt = 0; pt < 4; ++pt) {
+                for (int idx = threadIdx.x; idx < 256; idx += blockDim.x) {
+                    const int srow = idx >> 4, sc4 = idx & 15;  // 16 rows x 128 cols as uint4s (8 halfs each)
+                    const int arow = pt * 16 + srow;
+                    uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                    if (arow < cnt) v = *reinterpret_cast<const uint4*>(act16 + (size_t)(s0 + arow) * COLS + sbi * 256 + kg * 128 + sc4 * 8);
+                    *reinterpret_cast<uint4*>(&xs[srow][sc4 * 8]) = v;
+                }
+                __syncthreads();
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    const ncx_frag a = ncx_load_a(&xs[0][0], XST, n, 16 * t, hh);
+                    acc[pt] = ncx_wmma(a, bf[t], acc[pt]);
+                }
+                __syncthreads();
+            }
+        }
+    }
+    #pragma unroll
+    for (int pt = 0; pt < 4; ++pt) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int m = pt * 16 + ncx_tok(i, hh);
+            if (m < cnt) h[(size_t)order[s0 + m] * ROWS + r0 + n] = acc[pt][i];
+        }
+    }
+    __syncthreads();
+    }  // persistent work-unit loop
+#endif
+}
+
+
+// W2 (56-pair, smem-staged pair-tiles): same reuse structure; activations staged from the fp16
+// act buffer (by pair id), 16 rows x 128 cols per stage.
+__global__ void __launch_bounds__(512, 1) k_expert_w2_w56p(const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
+                                                          const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
+                                                          const _Float16* __restrict__ abuf, const uint8_t* __restrict__ e8p, float* __restrict__ y, int* __restrict__ counter) {
+#if defined(NCX_HAVE_WMMA)
+    constexpr int ROWS = 768, COLS = 4096;
+    constexpr int XST = 136;
+    __shared__ __align__(16) _Float16 xs[16][XST];
+    __shared__ int s_w;
+    for (;;) {
+        if (threadIdx.x == 0) s_w = atomicAdd(counter, 1);
+        __syncthreads();
+        const int w_unit = s_w;
+        const int it = w_unit / 3;
+        if (it >= *ng) return;
+        const int rb = w_unit - it * 3;
+    const int cnt = wl_c[it], s0 = wl_s[it];
+    const ExpDesc d = tab[wl_e[it]];
+    const uint8_t* base = d.base + d.w2off;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, n = lane & 15, hh = lane >> 4;
+    const int r0 = rb * 256 + warp * 16;
+    const int row = r0 + n;
+    ncx_f8 acc[4];
+    #pragma unroll
+    for (int pt = 0; pt < 4; ++pt)
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) acc[pt][i] = 0.f;
+        for (int kt = 0; kt < COLS / 1024; ++kt) {
+                for (int sl = 0; sl < 4; ++sl) {
+            const int sbi = kt * 4 + sl;
+                        for (int kg = 0; kg < 2; ++kg) {
+                SbRaw rr[8 * NCX_CPT];
+                #pragma unroll
+                for (int t = 0; t < 8; ++t)
+                    #pragma unroll
+                    for (int u = 0; u < NCX_CPT; ++u) sb_load1(d.c2, base, ROWS, COLS, row, sbi, 16 * kg + 2 * t + (NCX_CPT == 1 ? hh : u), rr[t * NCX_CPT + u]);
+                #pragma unroll
+                for (int i = 0; i < 8 * NCX_CPT; ++i) sb_load2(d.c2, rr[i], e8p);
+                ncx_frag bf[8];
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    #pragma unroll
+                    for (int u = 0; u < NCX_CPT; ++u) { float w[8]; sb_decode8(d.c2, rr[t * NCX_CPT + u], w); ncx_pack8(bf[t], 8 * u, w); }
+                }
+                #pragma unroll
+                for (int pt = 0; pt < 4; ++pt) {
+                    for (int idx = threadIdx.x; idx < 256; idx += blockDim.x) {
+                        const int srow = idx >> 4, sc8 = idx & 15;  // 16 rows x 128 cols as uint4s (8 fp16 each)
+                        const int arow = pt * 16 + srow;
+                        uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                        if (arow < cnt) v = *reinterpret_cast<const uint4*>(abuf + (size_t)order[s0 + arow] * COLS + kt * 1024 + sl * 256 + kg * 128 + sc8 * 8);
+                        *reinterpret_cast<uint4*>(&xs[srow][sc8 * 8]) = v;
+                    }
+                    __syncthreads();
+                    #pragma unroll
+                    for (int t = 0; t < 8; ++t) {
+                        const ncx_frag a = ncx_load_a(&xs[0][0], XST, n, 16 * t, hh);
+                        acc[pt] = ncx_wmma(a, bf[t], acc[pt]);
+                    }
+                    __syncthreads();
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int pt = 0; pt < 4; ++pt) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int m = pt * 16 + ncx_tok(i, hh);
+            if (m < cnt) y[(size_t)order[s0 + m] * ROWS + r0 + n] = acc[pt][i];
+        }
+    }
+    __syncthreads();
+    }  // persistent work-unit loop
+#endif
+}
+
+
 // act output in fp16 (same math as k_expert_act, including the flags&2 FWHT128): the grouped
 // W2 reads activations from global memory, so fp16 halves that traffic vs the fp32 sc.a buffer.
 __global__ void __launch_bounds__(128) k_expert_act16(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
