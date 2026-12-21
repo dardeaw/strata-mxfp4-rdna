@@ -1204,7 +1204,7 @@ void Engine::alloc_row_scratch(size_t T) {
     d_idx_kn = dalloc<bf16>(T * IDX_HD);
     d_idx_w = dalloc<bf16>(T * IDX_HEADS);
     d_idx_topk = dalloc<int32_t>(T * DSA_TOPK);
-    const size_t split_slots = std::max<size_t>(T, 256);  // nc-fastmtp: a decode window of up to 8 rows runs 32 splits each
+    const size_t split_slots = std::max<size_t>(std::max<size_t>(T, 256), 8192);  // nc-fastmtp decode 8x32 + prefill split-K (chunk 4096 x 2 splits)
     d_split_o = dalloc<float>(split_slots * ATT_HEADS * ATT_HD);
     d_split_ml = dalloc<float>(split_slots * ATT_HEADS * 2);
     d_router = dalloc<float>(T * NEXP);

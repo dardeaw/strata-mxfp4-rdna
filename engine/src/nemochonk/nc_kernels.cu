@@ -3745,7 +3745,10 @@ __global__ void __launch_bounds__(NW * 32) k_mqa_attn_wmma(const __nv_bfloat16* 
                                                            const int32_t* __restrict__ idx,
                                                            int top,
                                                            __nv_bfloat16* __restrict__ o,
-                                                           int pos, int H, int T) {
+                                                           int pos, int H, int T,
+                                                           float* __restrict__ partial_out,
+                                                           float* __restrict__ partial_ml,
+                                                           int n_splits) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
     constexpr int HD = 256;
     __shared__ __align__(16) __nv_bfloat16 smK[16][264];
@@ -3764,7 +3767,10 @@ __global__ void __launch_bounds__(NW * 32) k_mqa_attn_wmma(const __nv_bfloat16* 
     #pragma unroll
     for (int j = 0; j < 16; ++j) for (int i = 0; i < 8; ++i) acc[j][i] = 0.f;
 
-    for (int tile = 0; tile < top; tile += 16) {
+    const int sp = blockIdx.y;
+    const int chunk = (top + n_splits - 1) / n_splits;
+    const int tile0 = sp * chunk, tile1 = min(top, tile0 + chunk);
+    for (int tile = tile0; tile < tile1; tile += 16) {
         // stage K/V tile (16 positions x 256 dims) cooperatively: uint4 units
         for (int j = tid; j < 16 * 32; j += NW * 32) {
             const int r = j >> 5, c8 = j & 31;
@@ -3832,13 +3838,33 @@ __global__ void __launch_bounds__(NW * 32) k_mqa_attn_wmma(const __nv_bfloat16* 
         __syncthreads();  // smK/smV free for the next tile
     }
     // epilogue: out[head = w*16 + 8*hh + i][dim = dt*16 + n] = acc[dt][i] / s[i]
-    #pragma unroll
-    for (int dt = 0; dt < 16; ++dt) {
+    if (n_splits == 1) {
         #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int head = w * 16 + 8 * hh + i;
-            const float y = (s[i] > 0.f) ? (acc[dt][i] / s[i]) : 0.f;
-            o[((int64_t)tok * H + head) * HD + dt * 16 + n] = nc_f32_to_bf16_dev(y);
+        for (int dt = 0; dt < 16; ++dt) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int head = w * 16 + 8 * hh + i;
+                const float y = (s[i] > 0.f) ? (acc[dt][i] / s[i]) : 0.f;
+                o[((int64_t)tok * H + head) * HD + dt * 16 + n] = nc_f32_to_bf16_dev(y);
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int dt = 0; dt < 16; ++dt) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int head = w * 16 + 8 * hh + i;
+                partial_out[(((int64_t)tok * H + head) * n_splits + sp) * 256 + dt * 16 + n] = acc[dt][i];
+            }
+        }
+        if (n == 0) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int head = w * 16 + 8 * hh + i;
+                float* ml = partial_ml + (((int64_t)tok * H + head) * n_splits + sp) * 2;
+                ml[0] = m[i];
+                ml[1] = s[i];
+            }
         }
     }
 #endif  // __HIP_DEVICE_COMPILE__ && __GFX12__
@@ -3888,15 +3914,25 @@ void nc_mqa_attention(const __nv_bfloat16* q,
     if (use_tc && kv_type == NcKvType::BF16 && sparse_idx && head_dim == 256 && T >= 32 &&
         (n_heads == 16 || n_heads == 32) && out_act_q8 == nullptr && !std::getenv("NCX_NO_WMMA_MQA") &&
         nc_device_sm_version(0) >= 120) {  // gfx12 only: the WMMA kernel body is compiled for __GFX12__
-        if (n_heads == 16) {
-            k_mqa_attn_wmma<1><<<T, 32, 0, stream>>>(q, static_cast<const __nv_bfloat16*>(k_cache),
-                                                     static_cast<const __nv_bfloat16*>(v_cache),
-                                                     sparse_idx, topk, out, pos_start, n_heads, T);
-        } else {
-            k_mqa_attn_wmma<2><<<T, 64, 0, stream>>>(q, static_cast<const __nv_bfloat16*>(k_cache),
-                                                     static_cast<const __nv_bfloat16*>(v_cache),
-                                                     sparse_idx, topk, out, pos_start, n_heads, T);
+        int splits = 1;
+        if (T >= 1024 && T <= 4096) {
+            const char* se = std::getenv("NCX_MQA_SPLIT");
+            splits = se ? std::max(1, std::atoi(se)) : 2;
+            if (splits > 4) splits = 4;
+            while (splits > 1 && (int64_t)T * splits > 8192) --splits;  // split buffer slots (see ncx_main alloc)
         }
+        if (n_heads == 16) {
+            k_mqa_attn_wmma<1><<<dim3(T, splits), 32, 0, stream>>>(q, static_cast<const __nv_bfloat16*>(k_cache),
+                                                                    static_cast<const __nv_bfloat16*>(v_cache),
+                                                                    sparse_idx, topk, out, pos_start, n_heads, T,
+                                                                    split_out_scratch, split_ml_scratch, splits);
+        } else {
+            k_mqa_attn_wmma<2><<<dim3(T, splits), 64, 0, stream>>>(q, static_cast<const __nv_bfloat16*>(k_cache),
+                                                                    static_cast<const __nv_bfloat16*>(v_cache),
+                                                                    sparse_idx, topk, out, pos_start, n_heads, T,
+                                                                    split_out_scratch, split_ml_scratch, splits);
+        }
+        if (splits > 1) k_mqa_attn_merge<<<T * n_heads, 256, 0, stream>>>(split_out_scratch, split_ml_scratch, out, splits, nullptr, K_tot, 0);
         return;
     }
 #endif
