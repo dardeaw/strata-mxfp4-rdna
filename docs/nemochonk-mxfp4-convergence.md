@@ -101,6 +101,14 @@ were backported to build on ROCm 7.2 — see the HIP build fixes on the branch).
 - gfx12 WMMA tiled MQA (HIP port of the CUDA-only tiled kernel): mixer_dsa
   0.086 -> 0.034 ms/token; pp4096 ~2540, pp32768 ~2735 tok/s. DSA sub-split:
   in-proj 1%, indexer 2%, attention itself is the rest.
+- Fused WY gram+factor kernel (replaces SGEMM gram + factor launches;
+  default on HIP, `NCX_WY_FUSE=0` disables): g_rec 0.073 -> 0.043 ms/token.
+  RDNA4 arch default now `gdp_wy = true`.
+- Trunk WMMA GEMM tile MT 64 -> 128 as two 64-token halves through static
+  shared (dynamic-smem attribute silently fails on the templated kernel
+  under ROCm 7.2 — launches drop; caught by serve token comparison):
+  pp4096 2157-3109, pp8192 2960-3374, pp32768 2976-2983 tok/s across runs
+  (clock-state variance is large; long-prompt sustained ≈ 3000).
 - Still open for 3200: GDP recurrence chunking on HIP (WY SGEMM phases are
   launch-bound; recurrence ≈ WY measured), INT8 grouped experts on HIP
   (CUDA-only today), and host-sync overlap in the pool layer step.
