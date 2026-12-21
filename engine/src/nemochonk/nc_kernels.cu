@@ -13,6 +13,11 @@
 #include <cstring>
 #include <vector>
 #include <float.h>
+#if defined(STRATA_USE_HIP)
+#include <hipblaslt/hipblaslt.h>
+#include <mutex>
+#include <unordered_map>
+#endif
 
 namespace strata::nemochonk {
 
@@ -1015,6 +1020,115 @@ static void launch_bf16_gemm_wmma(const __nv_bfloat16* A, const __nv_bfloat16* W
 }
 #endif
 
+#if defined(STRATA_USE_HIP)
+// hipBLASLt tuned BF16 GEMM (fork convergence, pattern from engine/src/prefill/gemm.cu):
+// rocBLAS's default-algo BF16 GEMM runs far from peak on gfx1201 prefill shapes, so the top
+// heuristics are benchmarked once per exact (dev, M, N, K) shape and the winner cached.
+// Layouts mirror the GemmEx(OP_T, OP_N, N, M, K, W[ld=K], A[ld=K], C[ld=N]) call below.
+namespace {
+struct LtKey {
+    int dev, m, n, k;
+    bool operator==(const LtKey& o) const { return dev == o.dev && m == o.m && n == o.n && k == o.k; }
+};
+struct LtKeyHash {
+    size_t operator()(const LtKey& x) const noexcept {
+        size_t h = (size_t)(x.dev + 1) * 1000003ull;
+        h = h * 1315423911ull + (size_t)x.m; h = h * 1315423911ull + (size_t)x.n; h = h * 1315423911ull + (size_t)x.k;
+        return h;
+    }
+};
+struct LtEntry { hipblasLtMatmulAlgo_t algo = {}; size_t ws = 0; bool ok = false; };
+struct LtDesc {
+    hipblasLtMatmulDesc_t op = nullptr;
+    hipblasLtMatrixLayout_t a = nullptr, b = nullptr, c = nullptr;
+    ~LtDesc() {
+        if (op) hipblasLtMatmulDescDestroy(op);
+        if (a) hipblasLtMatrixLayoutDestroy(a);
+        if (b) hipblasLtMatrixLayoutDestroy(b);
+        if (c) hipblasLtMatrixLayoutDestroy(c);
+    }
+    bool init(int M, int N, int K) {
+        const hipblasOperation_t ta = HIPBLAS_OP_T, tb = HIPBLAS_OP_N;
+        return hipblasLtMatmulDescCreate(&op, HIPBLAS_COMPUTE_32F, HIP_R_32F) == HIPBLAS_STATUS_SUCCESS &&
+               hipblasLtMatmulDescSetAttribute(op, HIPBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)) == HIPBLAS_STATUS_SUCCESS &&
+               hipblasLtMatmulDescSetAttribute(op, HIPBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)) == HIPBLAS_STATUS_SUCCESS &&
+               hipblasLtMatrixLayoutCreate(&a, HIP_R_16BF, K, N, K) == HIPBLAS_STATUS_SUCCESS &&
+               hipblasLtMatrixLayoutCreate(&b, HIP_R_16BF, K, M, K) == HIPBLAS_STATUS_SUCCESS &&
+               hipblasLtMatrixLayoutCreate(&c, HIP_R_16BF, N, M, N) == HIPBLAS_STATUS_SUCCESS;
+    }
+};
+constexpr size_t kLtWsBytes = 128ull << 20;
+hipblasLtHandle_t g_lt_handle[32] = {};
+void* g_lt_ws[32] = {};
+
+bool nc_lt_bf16_gemm(const __nv_bfloat16* A, const __nv_bfloat16* W, __nv_bfloat16* C,
+                     int M, int N, int K, cudaStream_t stream) {
+    static const bool disabled = [] { const char* v = std::getenv("NC_LT_GEMM"); return v && v[0] == '0'; }();
+    if (disabled) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) return false;
+    static std::mutex mu;
+    static std::unordered_map<LtKey, LtEntry, LtKeyHash> cache;
+    const LtKey key{dev, M, N, K};
+    const float alpha = 1.0f, beta = 0.0f;
+    std::lock_guard<std::mutex> lk(mu);
+    auto it = cache.find(key);
+    if (it == cache.end()) {
+        LtEntry ent;
+        if (!g_lt_handle[dev] && hipblasLtCreate(&g_lt_handle[dev]) == HIPBLAS_STATUS_SUCCESS) {
+            if (cudaMalloc(&g_lt_ws[dev], kLtWsBytes) != cudaSuccess) cudaGetLastError();
+        }
+        if (g_lt_handle[dev] && g_lt_ws[dev]) {
+            LtDesc d;
+            hipblasLtMatmulPreference_t pref = nullptr;
+            if (d.init(M, N, K) && hipblasLtMatmulPreferenceCreate(&pref) == HIPBLAS_STATUS_SUCCESS) {
+                const size_t max_ws = kLtWsBytes;
+                hipblasLtMatmulPreferenceSetAttribute(pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_ws, sizeof(max_ws));
+                hipblasLtMatmulHeuristicResult_t hres[4];
+                int hret = 0;
+                if (hipblasLtMatmulAlgoGetHeuristic(g_lt_handle[dev], d.op, d.a, d.b, d.c, d.c, pref, 4, hres, &hret) == HIPBLAS_STATUS_SUCCESS) {
+                    hipEvent_t e0 = nullptr, e1 = nullptr;
+                    hipEventCreate(&e0); hipEventCreate(&e1);
+                    float best_ms = 1e30f;
+                    for (int i = 0; i < hret; ++i) {
+                        if (hres[i].state != HIPBLAS_STATUS_SUCCESS) continue;
+                        if (hipblasLtMatmul(g_lt_handle[dev], d.op, &alpha, W, d.a, A, d.b, &beta, C, d.c, C, d.c,
+                                            &hres[i].algo, g_lt_ws[dev], kLtWsBytes, stream) != HIPBLAS_STATUS_SUCCESS) {
+                            cudaGetLastError();
+                            continue;
+                        }
+                        if (e0 && e1) {
+                            hipEventRecord(e0, stream);
+                            if (hipblasLtMatmul(g_lt_handle[dev], d.op, &alpha, W, d.a, A, d.b, &beta, C, d.c, C, d.c,
+                                                &hres[i].algo, g_lt_ws[dev], kLtWsBytes, stream) != HIPBLAS_STATUS_SUCCESS) { cudaGetLastError(); continue; }
+                            hipEventRecord(e1, stream);
+                            hipEventSynchronize(e1);
+                            float ms = 1e30f;
+                            hipEventElapsedTime(&ms, e0, e1);
+                            if (ms < best_ms) { best_ms = ms; ent.algo = hres[i].algo; ent.ws = kLtWsBytes; ent.ok = true; }
+                        } else if (!ent.ok) {
+                            ent.algo = hres[i].algo; ent.ws = kLtWsBytes; ent.ok = true;
+                        }
+                    }
+                    if (e0) hipEventDestroy(e0);
+                    if (e1) hipEventDestroy(e1);
+                }
+                hipblasLtMatmulPreferenceDestroy(pref);
+            }
+        }
+        cache.emplace(key, ent);
+        if (std::getenv("NC_LT_DEBUG")) std::fprintf(stderr, "[nc-lt] M=%d N=%d K=%d ok=%d\n", M, N, K, (int)ent.ok);
+        return ent.ok;  // C already written by the tuning runs (beta=0)
+    }
+    if (!it->second.ok) return false;
+    LtDesc d;
+    if (!d.init(M, N, K)) return false;
+    return hipblasLtMatmul(g_lt_handle[dev], d.op, &alpha, W, d.a, A, d.b, &beta, C, d.c, C, d.c,
+                           &it->second.algo, g_lt_ws[dev], it->second.ws, stream) == HIPBLAS_STATUS_SUCCESS;
+}
+}  // namespace
+#endif  // STRATA_USE_HIP
+
 void nc_bf16_linear(cublasHandle_t handle,
                     const __nv_bfloat16* A, const __nv_bfloat16* W,
                     __nv_bfloat16* C, int M, int N, int K, cudaStream_t stream,
@@ -1027,6 +1141,9 @@ void nc_bf16_linear(cublasHandle_t handle,
     const float alpha = 1.0f, beta = 0.0f;
     const int sm = current_device_sm();
     if (sm >= 80) {
+#if defined(STRATA_USE_HIP)
+        if (M >= 256 && nc_lt_bf16_gemm(A, W, C, M, N, K, stream)) return;
+#endif
         cublasGemmEx(handle,
                      CUBLAS_OP_T, CUBLAS_OP_N,
                      N, M, K,

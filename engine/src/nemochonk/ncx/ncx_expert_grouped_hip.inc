@@ -60,7 +60,7 @@ __global__ void __launch_bounds__(256) k_expert_w1_w(const ExpDesc* __restrict__
     constexpr int ROWS = 4096, COLS = 768;
     const int it = blockIdx.y;
     if (it >= *ng) return;
-    __shared__ __align__(16) _Float16 xs[NCX_GPC * NCX_WXS1];
+    extern __shared__ __align__(16) _Float16 xs_w1[];  // dynamic: GPC=48 needs 74 KiB, over the 64 KiB static limit
     const int cnt = wl_c[it], s0 = wl_s[it];
     const ExpDesc d = tab[wl_e[it]];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, n = lane & 15, hh = lane >> 4;
@@ -74,7 +74,7 @@ __global__ void __launch_bounds__(256) k_expert_w1_w(const ExpDesc* __restrict__
                 for (int i = 0; i < 4; ++i) v[i] = __bfloat162float(zr[i]);
                 if (d.flags & 1) warp_fwht128(v, lane);
             }
-            _Float16* xp = &xs[q * NCX_WXS1 + warp * 128 + lane * 4];
+            _Float16* xp = &xs_w1[q * NCX_WXS1 + warp * 128 + lane * 4];
             xp[0] = (_Float16)v[0]; xp[1] = (_Float16)v[1]; xp[2] = (_Float16)v[2]; xp[3] = (_Float16)v[3];
         }
     }
@@ -98,7 +98,7 @@ __global__ void __launch_bounds__(256) k_expert_w1_w(const ExpDesc* __restrict__
                 ncx_frag b;
                 #pragma unroll
                 for (int u = 0; u < NCX_CPT; ++u) { float w[8]; sb_decode8(d.c1, rr[t * NCX_CPT + u], w); ncx_pack8(b, 8 * u, w); }
-                const ncx_frag a = ncx_load_a(xs, NCX_WXS1, n, sbi * 256 + kg * 128 + 16 * t, hh);
+                const ncx_frag a = ncx_load_a(xs_w1, NCX_WXS1, n, sbi * 256 + kg * 128 + 16 * t, hh);
                 c = ncx_wmma(a, b, c);
             }
         }
@@ -119,7 +119,7 @@ __global__ void __launch_bounds__(256) k_expert_w2_w(const ExpDesc* __restrict__
     constexpr int ROWS = 768, COLS = 4096;
     const int it = blockIdx.y;
     if (it >= *ng) return;
-    __shared__ __align__(16) _Float16 xs[NCX_GPC * NCX_WXS2];
+    extern __shared__ __align__(16) _Float16 xs_w2[];  // dynamic: GPC=32 needs 66 KiB, over the 64 KiB static limit
     const int cnt = wl_c[it], s0 = wl_s[it];
     const ExpDesc d = tab[wl_e[it]];
     const uint8_t* base = d.base + d.w2off;
@@ -134,7 +134,7 @@ __global__ void __launch_bounds__(256) k_expert_w2_w(const ExpDesc* __restrict__
             const int q = i >> 8, c4 = i & 255;
             float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
             if (q < cnt) v = *reinterpret_cast<const float4*>(abuf + (size_t)order[s0 + q] * COLS + kt * 1024 + c4 * 4);
-            _Float16* xp = &xs[q * NCX_WXS2 + c4 * 4];
+            _Float16* xp = &xs_w2[q * NCX_WXS2 + c4 * 4];
             xp[0] = (_Float16)v.x; xp[1] = (_Float16)v.y; xp[2] = (_Float16)v.z; xp[3] = (_Float16)v.w;
         }
         __syncthreads();
@@ -155,7 +155,7 @@ __global__ void __launch_bounds__(256) k_expert_w2_w(const ExpDesc* __restrict__
                     ncx_frag b;
                     #pragma unroll
                     for (int u = 0; u < NCX_CPT; ++u) { float w[8]; sb_decode8(d.c2, rr[t * NCX_CPT + u], w); ncx_pack8(b, 8 * u, w); }
-                    const ncx_frag a = ncx_load_a(xs, NCX_WXS2, n, sl * 256 + kg * 128 + 16 * t, hh);
+                    const ncx_frag a = ncx_load_a(xs_w2, NCX_WXS2, n, sl * 256 + kg * 128 + 16 * t, hh);
                     c = ncx_wmma(a, b, c);
                 }
             }

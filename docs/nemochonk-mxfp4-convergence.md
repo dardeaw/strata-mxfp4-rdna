@@ -80,10 +80,21 @@ were backported to build on ROCm 7.2 — see the HIP build fixes on the branch).
 4. **Regression gate**: every shared-header change runs the fork Qwen4 sealed
    config (output parity spot-check + tok/s) and `nc_unit_test` before merge.
 
-## Status
+## Status (2026-12-21, RX 9070 gfx1201, ROCm 7.2)
 
-- HIP build on ROCm 7.2/gfx1201: fixed by backporting upstream hip_compat
-  additions + 2 CMake link fixes + `SuffixDrafter::observe` stub (upstream
-  spec-layer sync is a separate reviewed change; the stub is a no-op).
-- `nc_unit_test` passes on gfx1201. GGUF runtime benchmarks pending model
-  transfer (UD-Q4_K_XL and MXFP4_MOE both staged on the NAS).
+- HIP build works (hip_compat backports + CMake HIP fixes + `observe` stub);
+  `nc_unit_test` passes on gfx1201.
+- **Prefill optimization results** (ncx, Compact pack, defaults only):
+  - Baseline upstream HIP: pp4096 ~440 tok/s (nc) / ~520 (ncx).
+  - `NCX_WMMA_GEMM=1` (now RDNA4 default): pp4096 1352 — the int8 WMMA trunk
+    GEMM is 8.6x faster than dequant+rocBLAS here (g_in 0.494 -> 0.057 ms/tok),
+    contrary to the Windows-era arch-table note.
+  - Grouped-expert tile `NCX_GPC` 16 -> 48 (dynamic shared memory in w1/w2):
+    pp4096 1943-2640, pp8192 2628, pp32768 2313 tok/s.
+  - hipBLASLt tuned BF16 GEMM in `nc_bf16_linear` (exact-shape heuristic
+    cache, fork `gemm.cu` pattern): engaged for DSA/GDP BF16 projections;
+    neutral-to-positive on top of WMMA.
+  - Remaining profile (pp4096): experts ~30% (x_prep+w1+w2), DSA 20%,
+    GDP recurrence 17%, trunk GEMM 12%.
+- UD-Q4_K_XL vs MXFP4_MOE GGUF on the nc engine: identical within noise
+  (pp2048 ~440, tg ~55-59; MTP tg ~67-78 at 75% acceptance).
