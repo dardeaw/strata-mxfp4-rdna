@@ -9,7 +9,7 @@
 //   gfx11: a lane reads the 16 weights of a tile (lanes 16..31 repeat lanes 0..15) with natural k order.
 #pragma once
 
-#define NCX_GEMM_MT 64   // tokens per block
+#define NCX_GEMM_MT 128   // tokens per block (was 64; staged in 64-token halves through static smem; 256 measured worse)
 #define NCX_GEMM_KT 256  // K per shared-memory tile
 #define NCX_GEMM_XST (NCX_GEMM_KT + 8)
 
@@ -30,7 +30,7 @@ template <typename OutT>
 __global__ void __launch_bounds__(256) k_gemm_q8_w(const int8_t* __restrict__ q, const float* __restrict__ sc, const _Float16* __restrict__ xh, int M, int N, int K,
                                                     OutT* __restrict__ y) {
 #if defined(NCX_HAVE_WMMA)
-    __shared__ __align__(16) _Float16 xs[NCX_GEMM_MT * NCX_GEMM_XST];
+    __shared__ __align__(16) _Float16 xs_gemm[64 * NCX_GEMM_XST];  // static: the block covers MT tokens in 64-token halves
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, n = lane & 15, hh = lane >> 4;
     const int m0 = blockIdx.y * NCX_GEMM_MT;
     const int r0 = blockIdx.x * 128 + warp * 16;
@@ -38,17 +38,19 @@ __global__ void __launch_bounds__(256) k_gemm_q8_w(const int8_t* __restrict__ q,
     const int row = r0 + n;
     const int8_t* qr = q + (size_t)(live ? row : 0) * K;
     const float* sr = sc + (size_t)(live ? row : 0) * (K >> 6);
-    ncx_f8 acc[4];
+    ncx_f8 acc[NCX_GEMM_MT / 16];
     #pragma unroll
-    for (int j = 0; j < 4; ++j) acc[j] = ncx_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    for (int j = 0; j < NCX_GEMM_MT / 16; ++j) acc[j] = ncx_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    for (int half = 0; half < NCX_GEMM_MT / 64; ++half) {
+    const int m0h = m0 + half * 64;
     #pragma unroll 1
     for (int kt = 0; kt < K; kt += NCX_GEMM_KT) {
         __syncthreads();
-        for (int i = threadIdx.x; i < NCX_GEMM_MT * (NCX_GEMM_KT / 8); i += 256) {  // 64 rows x 32 uint4
+        for (int i = threadIdx.x; i < 64 * (NCX_GEMM_KT / 8); i += 256) {  // 64 rows x 32 uint4
             const int mm = i >> 5, c8 = i & 31;
             uint4 v = make_uint4(0, 0, 0, 0);
-            if (m0 + mm < M) v = *reinterpret_cast<const uint4*>(xh + (size_t)(m0 + mm) * K + kt + c8 * 8);
-            *reinterpret_cast<uint4*>(&xs[mm * NCX_GEMM_XST + c8 * 8]) = v;
+            if (m0h + mm < M) v = *reinterpret_cast<const uint4*>(xh + (size_t)(m0h + mm) * K + kt + c8 * 8);
+            *reinterpret_cast<uint4*>(&xs_gemm[mm * NCX_GEMM_XST + c8 * 8]) = v;
         }
         __syncthreads();
         if (!live) continue;
@@ -64,10 +66,10 @@ __global__ void __launch_bounds__(256) k_gemm_q8_w(const int8_t* __restrict__ q,
             for (int j = 0; j < 8; ++j) { b0[j] = (_Float16)((float)qb[j] * e); b1[j] = (_Float16)((float)qb[8 + j] * e); }
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const _Float16* xp = &xs[(16 * j + n) * NCX_GEMM_XST + st * 32 + 16 * hh];
+                const _Float16* xp = &xs_gemm[(16 * j + n) * NCX_GEMM_XST + st * 32 + 16 * hh];
                 const ncx_frag a0 = *reinterpret_cast<const ncx_h8*>(xp), a1 = *reinterpret_cast<const ncx_h8*>(xp + 8);
-                acc[j] = ncx_wmma(a0, b0, acc[j]);
-                acc[j] = ncx_wmma(a1, b1, acc[j]);
+                acc[half * 4 + j] = ncx_wmma(a0, b0, acc[half * 4 + j]);
+                acc[half * 4 + j] = ncx_wmma(a1, b1, acc[half * 4 + j]);
             }
 #else
             const uint4 q0 = *reinterpret_cast<const uint4*>(qr + k0), q1 = *reinterpret_cast<const uint4*>(qr + k0 + 16);
@@ -78,15 +80,16 @@ __global__ void __launch_bounds__(256) k_gemm_q8_w(const int8_t* __restrict__ q,
             for (int j = 0; j < 16; ++j) { b0[j] = (_Float16)((float)p0[j] * e); b1[j] = (_Float16)((float)p1[j] * e); }
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                acc[j] = ncx_wmma(ncx_load_a(xs, NCX_GEMM_XST, 16 * j + n, st * 32, hh), b0, acc[j]);
-                acc[j] = ncx_wmma(ncx_load_a(xs, NCX_GEMM_XST, 16 * j + n, st * 32 + 16, hh), b1, acc[j]);
+                acc[half * 4 + j] = ncx_wmma(ncx_load_a(xs_gemm, NCX_GEMM_XST, 16 * j + n, st * 32, hh), b0, acc[half * 4 + j]);
+                acc[half * 4 + j] = ncx_wmma(ncx_load_a(xs_gemm, NCX_GEMM_XST, 16 * j + n, st * 32 + 16, hh), b1, acc[half * 4 + j]);
             }
 #endif
         }
     }
+    }  // half
     if (!live) return;
     #pragma unroll
-    for (int j = 0; j < 4; ++j) {
+    for (int j = 0; j < NCX_GEMM_MT / 16; ++j) {
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int m = m0 + 16 * j + ncx_tok(i, hh);
