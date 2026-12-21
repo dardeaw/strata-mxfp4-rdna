@@ -51,6 +51,50 @@ __device__ __forceinline__ void ncx_pack8(ncx_frag& b, int off, const float (&w)
 }
 #endif
 
+// MXFP4 packed decode: nibbles -> fp16 fragment words directly. The UE8M0 scale is a power of
+// two, so scaling is an exponent add (flush-to-zero below the fp16 subnormal range, clamp to
+// inf above it -- the affected weights are negligible either way). Other codes keep the
+// float sb_decode8 + pack path.
+#if defined(NCX_HAVE_WMMA)
+__device__ __forceinline__ void sb_decode8_frag(int code, const SbRaw& r, ncx_frag& frag, int off) {
+#if defined(NCX_HAVE_WMMA)
+    if (code == DC_MX) {
+        const uint32_t eb = __float_as_uint(r.eff);
+        const int kexp = (int)((eb >> 23) & 0xffu) - 127;
+        const bool zero = (r.eff == 0.f);
+        uint32_t* fw = reinterpret_cast<uint32_t*>(&frag);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t byte = (r.a >> (8 * j)) & 0xffu;
+            uint32_t p = 0;
+            #pragma unroll
+            for (int s = 0; s < 2; ++s) {
+                const uint32_t nib = (s == 0) ? (byte & 15u) : (byte >> 4);
+                const uint32_t e = (nib >> 1) & 3u, m = nib & 1u;
+                uint32_t bits = ((nib & 8u) << 12) | ((14u + e) << 10) | (m << 9);
+                const int ex = (int)(14u + e) + kexp;
+                if (((e | m) == 0) || zero || ex <= 0) {
+                    bits = 0;
+                } else if (ex > 30) {
+                    bits = (bits & 0x8000u) | (31u << 10);
+                } else {
+                    bits = (bits & 0x83ffu) | ((uint32_t)ex << 10);
+                }
+                p |= bits << (16 * s);
+            }
+            fw[(off >> 1) + j] = p;
+        }
+    } else {
+        float w[8];
+        sb_decode8(code, r, w);
+        ncx_pack8(frag, off, w);
+    }
+#else
+    (void)code; (void)r; (void)frag; (void)off;
+#endif
+}
+#endif  // NCX_HAVE_WMMA (sb_decode8_frag)
+
 // W1: h[p][r] = dot(row r of w1 (4096 x 768), x_p) for the pairs of one expert; grid (4096 / 128, work items), 256 threads (8 warps x 16 weight rows)
 __global__ void __launch_bounds__(256, 2) k_expert_w1_w(const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
                                                       const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
@@ -97,7 +141,7 @@ __global__ void __launch_bounds__(256, 2) k_expert_w1_w(const ExpDesc* __restric
             for (int t = 0; t < 8; ++t) {
                 ncx_frag b;
                 #pragma unroll
-                for (int u = 0; u < NCX_CPT; ++u) { float w[8]; sb_decode8(d.c1, rr[t * NCX_CPT + u], w); ncx_pack8(b, 8 * u, w); }
+                for (int u = 0; u < NCX_CPT; ++u) { sb_decode8_frag(d.c1, rr[t * NCX_CPT + u], b, 8 * u); }
                 const ncx_frag a = ncx_load_a(xs_w1, NCX_WXS1, n, sbi * 256 + kg * 128 + 16 * t, hh);
                 c = ncx_wmma(a, b, c);
             }
@@ -154,7 +198,7 @@ __global__ void __launch_bounds__(256) k_expert_w2_w(const ExpDesc* __restrict__
                 for (int t = 0; t < 8; ++t) {
                     ncx_frag b;
                     #pragma unroll
-                    for (int u = 0; u < NCX_CPT; ++u) { float w[8]; sb_decode8(d.c2, rr[t * NCX_CPT + u], w); ncx_pack8(b, 8 * u, w); }
+                    for (int u = 0; u < NCX_CPT; ++u) { sb_decode8_frag(d.c2, rr[t * NCX_CPT + u], b, 8 * u); }
                     const ncx_frag a = ncx_load_a(xs_w2, NCX_WXS2, n, sl * 256 + kg * 128 + 16 * t, hh);
                     c = ncx_wmma(a, b, c);
                 }
@@ -245,7 +289,7 @@ __global__ void __launch_bounds__(512, 1) k_expert_w1_w56(const ExpDesc* __restr
             #pragma unroll
             for (int t = 0; t < 8; ++t) {
                 #pragma unroll
-                for (int u = 0; u < NCX_CPT; ++u) { float w[8]; sb_decode8(d.c1, rr[t * NCX_CPT + u], w); ncx_pack8(bf[t], 8 * u, w); }
+                for (int u = 0; u < NCX_CPT; ++u) { sb_decode8_frag(d.c1, rr[t * NCX_CPT + u], bf[t], 8 * u); }
             }
             #pragma unroll
             for (int pt = 0; pt < 4; ++pt) {
@@ -314,7 +358,7 @@ __global__ void __launch_bounds__(512, 1) k_expert_w2_w56(const ExpDesc* __restr
                 #pragma unroll
                 for (int t = 0; t < 8; ++t) {
                     #pragma unroll
-                    for (int u = 0; u < NCX_CPT; ++u) { float w[8]; sb_decode8(d.c2, rr[t * NCX_CPT + u], w); ncx_pack8(bf[t], 8 * u, w); }
+                    for (int u = 0; u < NCX_CPT; ++u) { sb_decode8_frag(d.c2, rr[t * NCX_CPT + u], bf[t], 8 * u); }
                 }
                 #pragma unroll
                 for (int pt = 0; pt < 4; ++pt) {
@@ -406,9 +450,7 @@ __global__ void __launch_bounds__(512, 1) k_expert_w1_w56s(const ExpDesc* __rest
                     #pragma unroll
                     for (int u = 0; u < NCX_CPT; ++u) {
                         SbRaw r = sb_from_smem(&spl[0][0], sc_row, row_local, 16 * kg + 2 * t + (NCX_CPT == 1 ? hh : u));
-                        float w[8];
-                        sb_decode8(d.c1, r, w);
-                        ncx_pack8(bf[t], 8 * u, w);
+                        sb_decode8_frag(d.c1, r, bf[t], 8 * u);
                     }
                 }
             } else {
@@ -422,7 +464,7 @@ __global__ void __launch_bounds__(512, 1) k_expert_w1_w56s(const ExpDesc* __rest
                 #pragma unroll
                 for (int t = 0; t < 8; ++t) {
                     #pragma unroll
-                    for (int u = 0; u < NCX_CPT; ++u) { float w[8]; sb_decode8(d.c1, rr[t * NCX_CPT + u], w); ncx_pack8(bf[t], 8 * u, w); }
+                    for (int u = 0; u < NCX_CPT; ++u) { sb_decode8_frag(d.c1, rr[t * NCX_CPT + u], bf[t], 8 * u); }
                 }
             }
             {  // register-prefetched activation staging (pt+1 loads overlap pt WMMA)
@@ -507,9 +549,7 @@ __global__ void __launch_bounds__(512, 1) k_expert_w2_w56s(const ExpDesc* __rest
                         #pragma unroll
                         for (int u = 0; u < NCX_CPT; ++u) {
                             SbRaw r = sb_from_smem(&spl[0][0], sc_row, row_local, 16 * kg + 2 * t + (NCX_CPT == 1 ? hh : u));
-                            float w[8];
-                            sb_decode8(d.c2, r, w);
-                            ncx_pack8(bf[t], 8 * u, w);
+                            sb_decode8_frag(d.c2, r, bf[t], 8 * u);
                         }
                     }
                 } else {
@@ -523,7 +563,7 @@ __global__ void __launch_bounds__(512, 1) k_expert_w2_w56s(const ExpDesc* __rest
                     #pragma unroll
                     for (int t = 0; t < 8; ++t) {
                         #pragma unroll
-                        for (int u = 0; u < NCX_CPT; ++u) { float w[8]; sb_decode8(d.c2, rr[t * NCX_CPT + u], w); ncx_pack8(bf[t], 8 * u, w); }
+                        for (int u = 0; u < NCX_CPT; ++u) { sb_decode8_frag(d.c2, rr[t * NCX_CPT + u], bf[t], 8 * u); }
                     }
                 }
                 {  // register-prefetched activation staging
@@ -607,7 +647,7 @@ __global__ void __launch_bounds__(512, 1) k_expert_w1_w56p(const ExpDesc* __rest
             #pragma unroll
             for (int t = 0; t < 8; ++t) {
                 #pragma unroll
-                for (int u = 0; u < NCX_CPT; ++u) { float w[8]; sb_decode8(d.c1, rr[t * NCX_CPT + u], w); ncx_pack8(bf[t], 8 * u, w); }
+                for (int u = 0; u < NCX_CPT; ++u) { sb_decode8_frag(d.c1, rr[t * NCX_CPT + u], bf[t], 8 * u); }
             }
             #pragma unroll
             for (int pt = 0; pt < 4; ++pt) {
@@ -685,7 +725,7 @@ __global__ void __launch_bounds__(512, 1) k_expert_w2_w56p(const ExpDesc* __rest
                 #pragma unroll
                 for (int t = 0; t < 8; ++t) {
                     #pragma unroll
-                    for (int u = 0; u < NCX_CPT; ++u) { float w[8]; sb_decode8(d.c2, rr[t * NCX_CPT + u], w); ncx_pack8(bf[t], 8 * u, w); }
+                    for (int u = 0; u < NCX_CPT; ++u) { sb_decode8_frag(d.c2, rr[t * NCX_CPT + u], bf[t], 8 * u); }
                 }
                 #pragma unroll
                 for (int pt = 0; pt < 4; ++pt) {
