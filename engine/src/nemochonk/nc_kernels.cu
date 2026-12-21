@@ -1,5 +1,7 @@
 // engine/src/nemochonk/nc_kernels.cu - Multi-SM (sm_75..sm_120) roofline CUDA kernels for Mistral 5 NemoChonk.
 #include "nc_kernels.cuh"
+#include "ncx/ncx_kernels.hpp"  // NCX_PROF sub-segment marks via ::ncx::g_probe
+namespace ncx { __attribute__((weak)) void (*g_probe)(const char*) = nullptr; }  // weak default: ncx binary overrides with its strong definition
 #include "strata/kernels/dp4a.hpp"
 #include "nc_pdl.cuh"
 
@@ -2976,12 +2978,12 @@ __global__ void __launch_bounds__(128) k_dsa_indexer_scores_wmma(const __nv_bflo
     const int pos0 = blockIdx.x * 32 + (warp & 1) * 16;
     for (int i = tid; i < 32 * 16; i += 128) {
         const int r = i >> 4, c8 = i & 15;
-        const int p = pos0 + r;
+        const int p = (int)blockIdx.x * 32 + r;  // NOT pos0: pos0 is warp-dependent (staging is block-cooperative)
         if (p < pos_start + T) *reinterpret_cast<uint4*>(&smK[r][c8 * 8]) = *reinterpret_cast<const uint4*>(idx_k_cache + (int64_t)p * 128 + c8 * 8);
     }
     __syncthreads();
     nc_idx_f8 accS = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-    const int my_tok_base = tok0 + 8 * hh;  // C frag rows: tok = my_tok_base + i, col = pos0 + (warp&1)*16 + n
+    const int my_tok_base = tok0 + 8 * hh;  // C frag rows: tok = my_tok_base + i, col = pos0 + n
     for (int h = 0; h < idx_heads; ++h) {
         nc_idx_f8 c = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         #pragma unroll
@@ -2999,13 +3001,14 @@ __global__ void __launch_bounds__(128) k_dsa_indexer_scores_wmma(const __nv_bflo
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const int tk = my_tok_base + i;
-        const int p = pos0 + (warp & 1) * 16 + n;
+        const int p = pos0 + n;  // pos0 already carries the (warp&1)*16 half offset
         if (tk < T && p <= pos_start + tk) scores[(int64_t)tk * score_stride + p] = accS[i];
     }
 #else
     (void)q_idx; (void)w_idx; (void)idx_k_cache; (void)scores; (void)pos_start; (void)T; (void)score_stride; (void)idx_heads; (void)w_scale;
 #endif
 }
+
 #endif  // STRATA_USE_HIP
 
 // Tensor Core (sm_80+/sm_89/sm_120a) DSA Lightning Indexer prefill scorer:
@@ -3354,7 +3357,10 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
     } else
 #else
     (void)use_tc;
-#if defined(__GFX12__)
+    // NOTE: no `#if defined(__GFX12__)` here: __GFX12__ is only defined in the HIP device
+    // pass, never in this host function, so such a guard silently compiles the WMMA path
+    // out (the vec scorer then always runs). The runtime sm>=120 check is the real gate
+    // (kernel bodies are empty on non-gfx12 device passes and are never launched then).
     if (use_tc && idx_dim == 128 && idx_heads <= 8 && !std::getenv("NCX_NO_WMMA_IDX") && nc_device_sm_version(0) >= 120) {
         dim3 grid_w((max_kv + 31) / 32, (T + 31) / 32);
         k_dsa_indexer_scores_wmma<<<grid_w, 128, 0, stream>>>(
@@ -3364,14 +3370,13 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
         goto indexer_topk;
     }
 #endif
-#endif
     {
         dim3 grid((max_kv + 7) / 8, T);
         k_dsa_indexer_scores_vec<<<grid, 128, 0, stream>>>(
             q_idx, w_idx, idx_k_cache, score_scratch, pos_start, max_kv, idx_heads, w_scale);
     }
 indexer_topk:
-
+    if (::ncx::g_probe) ::ncx::g_probe("idx_scores");
     if (scores_only) return;
     if (T > 1 && max_kv > 8192 && !std::getenv("NCX_NO_HIST11")) {
         // Multi-row hist11 selection (2 passes over the scores vs radix's 5): scores are
@@ -3392,6 +3397,7 @@ indexer_topk:
             k_dsa_find_bin11<<<dim3(1, T), 256, 0, stream>>>(g_scratch11, hist_stride, topk);
             k_dsa_emit11<<<dim3(nb, T), 256, 0, stream>>>(score_scratch, max_kv, pos_start, topk, g_scratch11, hist_stride, max_kv, topk_out);
             k_dsa_finish11<<<dim3(1, T), 256, 0, stream>>>(score_scratch, topk, g_scratch11, hist_stride, max_kv, topk_out);
+            if (::ncx::g_probe) ::ncx::g_probe("idx_select");
             return;
         }
     }
@@ -3411,6 +3417,7 @@ indexer_topk:
         k_dsa_radix_topk<<<T, 256, 0, stream>>>(
             score_scratch, max_kv, topk_out, pos_start, topk);
     }
+    if (::ncx::g_probe) ::ncx::g_probe("idx_select");
 }
 
 template <NcKvType KV>
