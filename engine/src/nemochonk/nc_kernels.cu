@@ -2038,6 +2038,95 @@ __device__ __forceinline__ void d_gdp_wy_invert(float (&L)[96][97]) {
     }
 }
 
+// Fused gram+factor (env NCX_WY_FUSE=1): one block per GdpWyBlock computes gram = qk^T qk
+// into shared (tiled over k), builds+inverts L in place, and writes the scaled gram back —
+// replacing the batched-SGEMM gram + k_gdp_wy_factor launches. The epilogue (rhs/r/wu head)
+// mirrors k_gdp_wy_factor exactly, reading gram rows 96..127 from shared instead of global.
+__global__ void __launch_bounds__(256) k_gdp_wy_gramfactor(GdpWyBlock* __restrict__ blocks) {
+    GdpWyBlock& z = blocks[blockIdx.x];
+    extern __shared__ __align__(16) float smem_gf[];
+    float* sg = smem_gf;                       // gram [128][97]
+    float* qt = smem_gf + 128 * 97;            // qk tile [32][128]
+    __shared__ float gsel[32][33];
+    const int id = threadIdx.x;
+    if (id < 32) {
+        float f = 1.0f;
+        for (int j = id; j >= 0; --j) {
+            gsel[id][j + 1] = f;
+            f *= z.g[j];
+        }
+        gsel[id][0] = f;
+    }
+    // gram[a][b] = sum_k qk[k][a] * qk[k][b]  (a<128, b<96), register-accumulated per output
+    {
+        float acc96[48];
+        #pragma unroll
+        for (int u = 0; u < 48; ++u) acc96[u] = 0.f;
+        for (int kb = 0; kb < 128; kb += 32) {
+            for (int i = id; i < 32 * 128; i += 256) {
+                const int kk = kb + (i >> 7), cc = i & 127;
+                qt[(i >> 7) * 128 + cc] = z.qk[kk][cc];
+            }
+            __syncthreads();
+            #pragma unroll
+            for (int u = 0; u < 48; ++u) {
+                const int idx = id + u * 256;
+                if (idx < 128 * 96) {
+                    const int a = idx / 96, b = idx % 96;
+                    #pragma unroll
+                    for (int kk = 0; kk < 32; ++kk) acc96[u] = fmaf(qt[kk * 128 + a], qt[kk * 128 + b], acc96[u]);
+                }
+            }
+            __syncthreads();
+        }
+        #pragma unroll
+        for (int u = 0; u < 48; ++u) {
+            const int idx = id + u * 256;
+            if (idx < 128 * 96) sg[(idx / 96) * 97 + (idx % 96)] = acc96[u];
+        }
+    }
+    __syncthreads();
+    // L in place over sg rows 0..95 (same build as k_gdp_wy_factor)
+    for (int p = id; p < 96 * 96; p += 256) {
+        const int i = p / 96, j = p % 96;
+        sg[i * 97 + j] = (j == i) ? 1.0f : ((j < i) ? (z.beta[i] * sg[i * 97 + j] * gsel[i / 3][j / 3 + 1]) : 0.0f);
+    }
+    __syncthreads();
+    {
+        auto& L = *reinterpret_cast<float (*)[96][97]>(sg);
+        d_gdp_wy_invert<1>(L);
+        d_gdp_wy_invert<2>(L);
+        d_gdp_wy_invert<4>(L);
+        d_gdp_wy_invert<8>(L);
+        d_gdp_wy_invert<16>(L);
+        d_gdp_wy_invert<32>(L);
+        d_gdp_wy_invert<64>(L);
+    }
+    for (int p = id; p < 96 * 96; p += 256) {
+        const int i = p / 96, j = p % 96;
+        z.gram[i][j] = sg[i * 97 + j] * z.beta[j];
+    }
+    for (int p = id; p < 32 * 96; p += 256) {
+        const int i = p / 96, j = p % 96;
+        z.gram[96 + i][j] = sg[(96 + i) * 97 + j];
+    }
+    for (int p = id; p < 128 * 96; p += 256) {
+        const int i = p / 128, j = p % 128;
+        const float kk = z.qk[i][j];
+        z.rhs[i][j] = -gsel[i / 3][0] * kk;
+        z.r[32 + j][i] = gsel[31][i / 3 + 1] * kk;
+    }
+    for (int p = id; p < 32 * 96; p += 256) {
+        const int i = p / 96, j = p % 96;
+        z.r[i][j] = ((j / 3) <= i) ? (gsel[i][j / 3 + 1] * sg[(96 + i) * 97 + j]) : 0.0f;
+    }
+    if (id == 0) z.total = gsel[31][0];
+    for (int p = id; p < 32 * 192; p += 256) {
+        const int i = p / 192, j = p % 192;
+        z.wu[96 + i][j] = (j < 128) ? (gsel[i][0] * z.qk[96 + i][j]) : 0.0f;
+    }
+}
+
 __global__ void k_gdp_wy_factor(GdpWyBlock* __restrict__ blocks) {
     GdpWyBlock& z = blocks[blockIdx.x];
     __shared__ float L[96][97];
@@ -2333,10 +2422,28 @@ bool nc_gdp_wy_prefill(cublasHandle_t cublas, void* workspace, size_t workspace_
         if (wyprof) cudaEventRecord(pe[1], stream);
 
         GdpWyBlock* z = blocks;
-        if (mm(128, 96, 128, &z->qk[0][0], 128, &z->qk[0][0], 128, &z->gram[0][0], 96, count, true, false, false) != CUBLAS_STATUS_SUCCESS)
-            return false;
-        if (wyprof) cudaEventRecord(pe[2], stream);
-        k_gdp_wy_factor<<<count, 256, 0, stream>>>(z);
+        {
+            static const bool wy_fuse = [] {
+                const char* v = std::getenv("NCX_WY_FUSE");
+                if (v) return std::atoi(v) != 0;
+#if defined(STRATA_USE_HIP)
+                return true;  // measured faster on gfx1201 (RX 9070); NCX_WY_FUSE=0 keeps the SGEMM path
+#else
+                return false;
+#endif
+            }();
+            if (wy_fuse) {
+                const size_t gf_smem = (size_t)(128 * 97 + 32 * 128) * sizeof(float);
+                static bool gf_attr = false;
+                if (!gf_attr) { cudaFuncSetAttribute(k_gdp_wy_gramfactor, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)gf_smem); gf_attr = true; }
+                k_gdp_wy_gramfactor<<<count, 256, gf_smem, stream>>>(z);
+            } else {
+                if (mm(128, 96, 128, &z->qk[0][0], 128, &z->qk[0][0], 128, &z->gram[0][0], 96, count, true, false, false) != CUBLAS_STATUS_SUCCESS)
+                    return false;
+                if (wyprof) cudaEventRecord(pe[2], stream);
+                k_gdp_wy_factor<<<count, 256, 0, stream>>>(z);
+            }
+        }
         if (wyprof) cudaEventRecord(pe[3], stream);
         if (mm(96, 192, 96, &z->gram[0][0], 96, &z->rhs[0][0], 192, &z->wu[0][0], 192, count, false, false, false) != CUBLAS_STATUS_SUCCESS)
             return false;
