@@ -168,3 +168,253 @@ __global__ void __launch_bounds__(256) k_expert_w2_w(const ExpDesc* __restrict__
     }
 #endif
 }
+
+// ---- INT8 dp4a grouped W1 (HIP port of ncx_expert_grouped_i8.inc's k_i8_w1 math) ----
+// Weights decode to exact int8 (i8_dec), activations are the k_zq-quantized planes
+// (hi*256+lo per 128-block, per-token scales), dots run on sudot4 (v_sdot4_i32_i8).
+// Layout mirrors i8_sb's accumulator structure so scale chaining matches the CUDA path.
+namespace ncx_i8d {
+__device__ __forceinline__ void q128_hip(const float (&v)[4], float& scale, uint32_t& wh, uint32_t& wl) {
+    float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    scale = m > 0.f ? m * (1.0f / 32512.0f) : 1.0f;
+    const float inv = m > 0.f ? 32512.0f / m : 0.f;
+    wh = 0; wl = 0;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int q = __float2int_rn(v[i] * inv);
+        q = max(-32512, min(32512, q));
+        const int hi = (q + 128) >> 8;
+        const int lo = q - hi * 256;
+        wh |= (uint32_t)(hi & 255) << (8 * i);
+        wl |= (uint32_t)(lo & 255) << (8 * i);
+    }
+}
+__device__ __forceinline__ void init_s3_lut_hip(uint32_t* lut) {
+    for (int i = threadIdx.x; i < 4096; i += blockDim.x) {
+        uint32_t w = 0;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int q = ((i >> (2 * k)) & 3) + 4 * ((i >> (8 + k)) & 1);
+            w |= (uint32_t)((2 * q - 7) & 255) << (8 * k);
+        }
+        lut[i] = w;
+    }
+}
+template <int C>
+__device__ __forceinline__ void i8_dec_hip(const SbRaw& r, const uint32_t* lut, uint32_t& w0, uint32_t& w1) {
+    if constexpr (C == DC_MX) {
+        w0 = (uint32_t)e2m1x2_4(r.a);
+        w1 = (uint32_t)e2m1x2_4(r.a >> 16);
+    } else if constexpr (C == DC_E8P) {
+        const uint32_t sg = r.a >> 8;
+        w0 = neg_bytes(r.b, sign_mask4(sg & 0xFu));
+        w1 = neg_bytes(r.c, sign_mask4((sg >> 4) & 0xFu));
+    } else {
+        w0 = lut[(r.a & 0xFFu) | ((r.b & 0xFu) << 8)];
+        w1 = lut[((r.a >> 8) & 0xFFu) | ((r.b >> 4) << 8)];
+    }
+}
+template <int C>
+__device__ __forceinline__ float i8_wscale_hip(const SbRaw& r) { return C == DC_E8P ? r.eff : 0.5f * r.eff; }
+__device__ __forceinline__ int sdot4_hip(int a, int b, int c) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_sudot4(true, a, true, b, c, false);  // signed x signed dot4 (gfx11/gfx12 form, cf. hip_compat/intrinsics.hpp)
+#else
+    return c;
+#endif
+}
+
+template <int C, int NT>
+__device__ __forceinline__ void i8_sb_dp(const uint8_t* __restrict__ base, int rows, int K, int row0, int sbi, int g, int t, const uint32_t* lut,
+                                         const uint8_t* e8p, const int8_t* xh, const int8_t* xl, int xs, int kloc, const float* xsc, int sblk, int ntl,
+                                         float (&acc)[NT][4]) {
+    SbRaw ra[8], rb[8];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        sb_load1(C, base, rows, K, row0, sbi, t + 4 * r, ra[r]);
+        sb_load1(C, base, rows, K, row0 + 8, sbi, t + 4 * r, rb[r]);
+    }
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) { sb_load2(C, ra[r], e8p); sb_load2(C, rb[r], e8p); }
+    float blk[NT][4];
+    int ch[NT][4], cl[NT][4];
+    #pragma unroll
+    for (int n = 0; n < NT; ++n) for (int j = 0; j < 4; ++j) { blk[n][j] = 0.f; ch[n][j] = 0; cl[n][j] = 0; }
+    constexpr bool GRP2 = C != DC_MX;
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        uint32_t wa0, wa1, wb0, wb1;
+        i8_dec_hip<C>(ra[r], lut, wa0, wa1);
+        i8_dec_hip<C>(rb[r], lut, wb0, wb1);
+        const bool first = !GRP2 || (r & 1) == 0;
+        const bool last = !GRP2 || (r & 1) == 1;
+        #pragma unroll
+        for (int n = 0; n < NT; ++n) {
+            if (n < ntl) {
+                const int off0 = (n * 8 + 2 * t) * xs + kloc + 32 * r + 8 * t;
+                const int off1 = off0 + xs;
+                if (first) {
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) { ch[n][j] = 0; cl[n][j] = 0; }
+                }
+                const int2 bh0 = *reinterpret_cast<const int2*>(xh + off0);
+                const int2 bh1 = *reinterpret_cast<const int2*>(xh + off1);
+                const int2 bl0 = *reinterpret_cast<const int2*>(xl + off0);
+                const int2 bl1 = *reinterpret_cast<const int2*>(xl + off1);
+                ch[n][0] = sdot4_hip((int)wa0, bh0.x, ch[n][0]);
+                ch[n][0] = sdot4_hip((int)wa1, bh0.y, ch[n][0]);
+                ch[n][1] = sdot4_hip((int)wa0, bh1.x, ch[n][1]);
+                ch[n][1] = sdot4_hip((int)wa1, bh1.y, ch[n][1]);
+                ch[n][2] = sdot4_hip((int)wb0, bh0.x, ch[n][2]);
+                ch[n][2] = sdot4_hip((int)wb1, bh0.y, ch[n][2]);
+                ch[n][3] = sdot4_hip((int)wb0, bh1.x, ch[n][3]);
+                ch[n][3] = sdot4_hip((int)wb1, bh1.y, ch[n][3]);
+                cl[n][0] = sdot4_hip((int)wa0, bl0.x, cl[n][0]);
+                cl[n][0] = sdot4_hip((int)wa1, bl0.y, cl[n][0]);
+                cl[n][1] = sdot4_hip((int)wa0, bl1.x, cl[n][1]);
+                cl[n][1] = sdot4_hip((int)wa1, bl1.y, cl[n][1]);
+                cl[n][2] = sdot4_hip((int)wb0, bl0.x, cl[n][2]);
+                cl[n][2] = sdot4_hip((int)wb1, bl0.y, cl[n][2]);
+                cl[n][3] = sdot4_hip((int)wb0, bl1.x, cl[n][3]);
+                cl[n][3] = sdot4_hip((int)wb1, bl1.y, cl[n][3]);
+                if (last) {
+                    const float fa = i8_wscale_hip<C>(ra[r]), fb = i8_wscale_hip<C>(rb[r]);
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int iv = ch[n][j] * 256 + cl[n][j];
+                        blk[n][j] = fmaf((float)iv, j < 2 ? fa : fb, blk[n][j]);
+                    }
+                }
+            }
+        }
+        if ((r & 3) == 3) {
+            const int b = sblk + (r >> 2);
+            #pragma unroll
+            for (int n = 0; n < NT; ++n) {
+                if (n < ntl) {
+                    const float s0 = xsc[(n * 8 + 2 * t) * 8 + b], s1 = xsc[(n * 8 + 2 * t + 1) * 8 + b];
+                    acc[n][0] = fmaf(blk[n][0], s0, acc[n][0]);
+                    acc[n][1] = fmaf(blk[n][1], s1, acc[n][1]);
+                    acc[n][2] = fmaf(blk[n][2], s0, acc[n][2]);
+                    acc[n][3] = fmaf(blk[n][3], s1, acc[n][3]);
+                }
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) blk[n][j] = 0.f;
+            }
+        }
+    }
+}
+
+constexpr int NCX_I8_XS1 = 768 + 32;
+
+template <int NT>
+__global__ void __launch_bounds__(256) k_i8_w1_dp(const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e, const int* __restrict__ wl_s,
+                                                 const int* __restrict__ wl_c, const int* __restrict__ ng, const int8_t* __restrict__ zq, const float* __restrict__ zs,
+                                                 const uint8_t* __restrict__ e8p, int K10, float* __restrict__ h) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    constexpr int ROWS = 4096, COLS = 768, PLANE = (8 * NT) * NCX_I8_XS1;
+    const int it = blockIdx.y;
+    if (it >= *ng) return;
+    extern __shared__ __align__(16) int8_t sm1_dp[];
+    __shared__ __align__(16) uint32_t lut_dp[4096];
+    int8_t* xh = sm1_dp;
+    int8_t* xl = sm1_dp + PLANE;
+    float* xsc = reinterpret_cast<float*>(sm1_dp + 2 * PLANE);
+    const int cnt = wl_c[it], s0 = wl_s[it];
+    const ExpDesc d = tab[wl_e[it]];
+    if (d.base == nullptr) return;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    if (d.c1 == DC_S3) init_s3_lut_hip(lut_dp);
+    {
+        const int var = d.flags & 1;
+        for (int i = threadIdx.x; i < (8 * NT) * 48; i += 256) {
+            const int q = i / 48, c16 = i - q * 48;
+            uint4 vh = make_uint4(0, 0, 0, 0), vl = vh;
+            if (q < cnt) {
+                const int8_t* zp = zq + ((size_t)(order[s0 + q] / K10) * 2 + var) * 1536 + c16 * 16;
+                vh = *reinterpret_cast<const uint4*>(zp);
+                vl = *reinterpret_cast<const uint4*>(zp + 768);
+            }
+            *reinterpret_cast<uint4*>(xh + q * NCX_I8_XS1 + c16 * 16) = vh;
+            *reinterpret_cast<uint4*>(xl + q * NCX_I8_XS1 + c16 * 16) = vl;
+        }
+        for (int i = threadIdx.x; i < (8 * NT) * 8; i += 256) {
+            const int q = i >> 3, j = i & 7;
+            xsc[q * 8 + j] = q < cnt ? zs[((size_t)(order[s0 + q] / K10) * 2 + var) * 8 + j] : 1.0f;
+        }
+    }
+    __syncthreads();
+    const int row0 = blockIdx.x * 128 + warp * 16 + g;
+    const int ntl = (cnt + 7) >> 3;
+    float acc[NT][4];
+    #pragma unroll
+    for (int n = 0; n < NT; ++n)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) acc[n][j] = 0.f;
+    #pragma unroll 1
+    for (int sbi = 0; sbi < COLS / 256; ++sbi) {
+        if (d.c1 == DC_MX) i8_sb_dp<DC_MX, NT>(d.base, ROWS, COLS, row0, sbi, g, t, lut_dp, e8p, xh, xl, NCX_I8_XS1, sbi * 256, xsc, sbi * 2, ntl, acc);
+        else if (d.c1 == DC_E8P) i8_sb_dp<DC_E8P, NT>(d.base, ROWS, COLS, row0, sbi, g, t, lut_dp, e8p, xh, xl, NCX_I8_XS1, sbi * 256, xsc, sbi * 2, ntl, acc);
+        else i8_sb_dp<DC_S3, NT>(d.base, ROWS, COLS, row0, sbi, g, t, lut_dp, e8p, xh, xl, NCX_I8_XS1, sbi * 256, xsc, sbi * 2, ntl, acc);
+    }
+    #pragma unroll
+    for (int n = 0; n < NT; ++n) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int q = n * 8 + 2 * t + (j & 1);
+            if (q < cnt) h[(size_t)order[s0 + q] * ROWS + row0 + (j >> 1) * 8] = acc[n][j];
+        }
+    }
+#endif
+}
+
+__global__ void __launch_bounds__(192) k_zq_hip(const __nv_bfloat16* __restrict__ zb, int8_t* __restrict__ zq, float* __restrict__ zs) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const int tok = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    float v0[4];
+    const __nv_bfloat16* zr = zb + (size_t)tok * 768 + warp * 128 + lane * 4;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) v0[i] = __bfloat162float(zr[i]);
+    #pragma unroll
+    for (int var = 0; var < 2; ++var) {
+        float v[4] = {v0[0], v0[1], v0[2], v0[3]};
+        if (var) warp_fwht128(v, lane);
+        float sc;
+        uint32_t wh, wl;
+        q128_hip(v, sc, wh, wl);
+        int8_t* o = zq + ((size_t)tok * 2 + var) * 1536;
+        *reinterpret_cast<uint32_t*>(o + warp * 128 + lane * 4) = wh;
+        *reinterpret_cast<uint32_t*>(o + 768 + warp * 128 + lane * 4) = wl;
+        if (lane == 0) zs[((size_t)tok * 2 + var) * 8 + warp] = sc;
+    }
+#endif
+}
+
+int8_t* g_zq_dp = nullptr;
+float* g_zs_dp = nullptr;
+int g_zq_dp_cap = 0;
+
+inline void launch_i8_w1_dp(const ExpDesc* tab, const int* order, const int* wl_e, const int* wl_s,
+                            const int* wl_c, const int* ng, const __nv_bfloat16* z, const uint8_t* e8p,
+                            int K10, float* h, int need2, int T, cudaStream_t st) {
+    constexpr int NT = NCX_GPC / 8;
+    const size_t smem1 = (size_t)(8 * NT) * NCX_I8_XS1 * 2 + (8 * NT) * 8 * sizeof(float) + 4096 * sizeof(uint32_t);
+    static bool attr_set = false;
+    if (!attr_set) {
+        attr_set = true;
+        cudaFuncSetAttribute(k_i8_w1_dp<NT>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem1);
+    }
+    if (T > g_zq_dp_cap) {
+        if (g_zq_dp) { cudaFree(g_zq_dp); cudaFree(g_zs_dp); }
+        g_zq_dp_cap = std::max(T, 1024);
+        if (cudaMalloc(&g_zq_dp, (size_t)g_zq_dp_cap * 3072) != cudaSuccess || cudaMalloc(&g_zs_dp, (size_t)g_zq_dp_cap * 64) != cudaSuccess) {
+            std::fprintf(stderr, "ncx: i8dp latent scratch alloc failed\n");
+            std::abort();
+        }
+    }
+    k_zq_hip<<<T, 192, 0, st>>>(z, g_zq_dp, g_zs_dp);
+    k_i8_w1_dp<NT><<<dim3(4096 / 128, need2), 256, smem1, st>>>(tab, order, wl_e, wl_s, wl_c, ng, g_zq_dp, g_zs_dp, e8p, K10, h);
+}
+}  // namespace ncx_i8d

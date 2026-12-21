@@ -315,10 +315,15 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
 #else
     k_group_pairs_t<NCX_GPC><<<1, 1024, 0, st>>>(d_ids, d_pairs, np, g_gs.order, g_gs.wl, g_gs.wl + g_gs.cap2, g_gs.wl + 2 * g_gs.cap2, g_gs.ng);
     {
-        const size_t w1_smem = (size_t)NCX_GPC * NCX_WXS1 * sizeof(_Float16);
-        static bool w1_attr_set = false;
-        if (!w1_attr_set) { cudaFuncSetAttribute(k_expert_w1_w, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)w1_smem); w1_attr_set = true; }
-        k_expert_w1_w<<<dim3(4096 / 128, need2), 256, w1_smem, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.z, e8p, K10, sc.h);
+        static const bool i8_w1 = std::getenv("NCX_I8_W1") && std::atoi(std::getenv("NCX_I8_W1")) != 0;
+        if (i8_w1) {
+            ncx_i8d::launch_i8_w1_dp(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.z, e8p, K10, sc.h, need2, g_cur_T, st);
+        } else {
+            const size_t w1_smem = (size_t)NCX_GPC * NCX_WXS1 * sizeof(_Float16);
+            static bool w1_attr_set = false;
+            if (!w1_attr_set) { cudaFuncSetAttribute(k_expert_w1_w, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)w1_smem); w1_attr_set = true; }
+            k_expert_w1_w<<<dim3(4096 / 128, need2), 256, w1_smem, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.z, e8p, K10, sc.h);
+        }
     }
 #endif
     if (g_probe) g_probe("x_w1");
