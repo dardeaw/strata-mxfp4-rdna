@@ -55,6 +55,37 @@ Agent tool-call suite (8 tasks, `bench_protocol.py`): 8/8 passed,
 78.7-123.9 tok/s.
 
 Concurrent decode (coding prompts, 384 tok/stream, aggregate tokens/s): c1 123.4, c2 124.0, c4 164.3, c8 166.5 — the ceiling is ~165 tok/s at 4+ streams; beyond `--batch 4` it is queueing, not parallelism.
+
+## Results — NemoChonk-Nano-95B-A7B (`v0.7.9`, RX 9070 16 GB)
+
+Mistral 5 NemoChonk support (upstream `strata-nemochonk` engine, PR #10138) merged into this fork on `feat/mistral5-nemochonk-nano` (PR #1), including the fork's ncx engine work, mixed-batch serve slots and KV quantization (`bf16|q8_0|q4_0`). Three silent-launch bugs found during bring-up are fixed in `v0.7.9`: the gfx12 WMMA indexer scorer was never dispatched on HIP (`__GFX12__` is a device-pass-only macro in a host function) and had two indexing bugs; the fused GDP WY gram kernel exceeded the gfx1201 LDS limit (and computed the transposed gram); the HIP grouped-expert kernels exceeded LDS and only computed the first 16 pairs per work item. `nc_unit_test` is fully green again (62 checks). Until the ncx grouped path regains its 56-pair weight reuse within the LDS budget (register-held pair tiles), production serving on the RX 9070 uses the nc engine with the UD-Q4_K_XL GGUF below.
+
+Measured with `bench_protocol.py` (prefill ladder + decode scenarios, cold KV) on the production server (`strata-nemochonk --model UD-Q4_K_XL-00001-of-00002.gguf --ctx 131072 --kv q8_0 --mtp-gguf mtp-...-Q8_0.gguf --mtp-depth 2`, chars/token 5.069), engine v0.7.9, 2026-12-21.
+
+Prefill (cold KV, `timings.prompt_per_second`):
+
+| Length | Tokens | Speed | Wall |
+|---:|---:|---:|---:|
+| 2K | 2,047 | **404.8 tok/s** | 5.1 s |
+| 4K | 4,054 | **416.8 tok/s** | 9.8 s |
+| 8K | 8,202 | **409.3 tok/s** | 20.1 s |
+| 16K | 16,263 | **410.9 tok/s** | 39.6 s |
+| 32K | 32,508 | **406.0 tok/s** | 80.1 s |
+| 64K | 65,136 | **395.0 tok/s** | 165.0 s |
+
+Decode (`timings.predicted_per_second`, MTP acceptance in parentheses):
+
+| Scenario | Speed | Accept |
+|---|---:|---:|
+| `prose` | **58.0 tok/s** | 39.7% |
+| `fib` | **62.7 tok/s** | 73.6% |
+| `json` | **59.0 tok/s** | 59.0% |
+| `code` | **74.6 tok/s** | 75.5% |
+| `repeat` | **113.7 tok/s** | 100.0% |
+
+Agent tool-call suite (8 tasks, `bench_protocol.py`): 8/8 passed,
+68.7-92.9 tok/s.
+
 ## Quick Build & Run
 
 ```bash
