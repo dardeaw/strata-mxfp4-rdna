@@ -243,7 +243,7 @@ inline ArchConfig arch_table(ArchClass c) {
         // AMD (nc-hip / sp-hip lane): their own entries so that no AMD card falls into an NVIDIA class by its reported compute capability.
         // The int8 dp4a expert + trunk kernels (ncx_sm86_*.cuh) run on v_dot4 (sudot4 on gfx11 / gfx12, sdot4 on gfx103x).
         case ArchClass::RDNA4:
-            k.gdp_wy = true;  // RX 9070 Linux/ROCm 7.2 measured (2026-12-21): with the fused gram+factor kernel (NCX_WY_FUSE, default on HIP) WY prefill beats the recurrence (g_rec 0.073 -> 0.043 ms/token); the Windows-era "WY costs 2.9 ms/token" note was the unfused SGEMM path
+            k.gdp_wy = false;  // RX 9070 Linux/ROCm 7.2 re-measured with the repaired WY kernels (2026-12-21): WY prefill costs 3.06 ms/token (86% of pp4096; its knock-on hipBLAS stages dominate) vs ~0.05 for the recurrence -- pp4096 284 vs 1434 tok/s. The earlier "WY beats recurrence" measurement was taken while the fused gram launch was silently failing. NCX_NO_WY still forces the recurrence on other classes.
             k.wmma_gemm = true;  // RX 9070 Linux/ROCm 7.2 measured (2026-12-21): f16 WMMA trunk GEMM is 2x the dequant+hipBLAS path at pp4096 (1352 vs 661 tok/s) — the "slower with both" note below was from the Windows R9700 setup
             k.scratch_div = 4;   // measured on RX 9070: +10% pp vs the default 8
             k.trunk_dp = true; k.expert_i8 = 2;

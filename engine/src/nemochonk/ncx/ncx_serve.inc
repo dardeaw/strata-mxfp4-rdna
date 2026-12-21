@@ -314,7 +314,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             }
             o += T;
             if (o == n) e.logits(T - 1, 1);
-            if (o < n && o % 4096 == 0) { std::vector<int> save(live); live.resize((size_t)o); add_ckpt(); live = std::move(save); }
+            // Mid-prefill checkpoints every 32768 tokens: each save copies ~33 MiB of GDP state
+            // D2H and synchronizes, which at 4096-token intervals roughly halved measured
+            // prefill speed through the serve loop. The end-of-prompt checkpoint below (the one
+            // multi-turn prefix reuse actually needs) is unaffected.
+            if (o < n && o % 32768 == 0) { std::vector<int> save(live); live.resize((size_t)o); add_ckpt(); live = std::move(save); }
             const double nw = now_s();
             if (nw - last_pp > 0.25 || o == n) {
                 std::printf("PP %d %d %.2f %.2f\n", o, n, (nw - t0) * 1000.0, (o - reused) / std::max(1e-9, nw - t0));
