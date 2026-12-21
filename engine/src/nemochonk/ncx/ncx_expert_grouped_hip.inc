@@ -52,7 +52,7 @@ __device__ __forceinline__ void ncx_pack8(ncx_frag& b, int off, const float (&w)
 #endif
 
 // W1: h[p][r] = dot(row r of w1 (4096 x 768), x_p) for the pairs of one expert; grid (4096 / 128, work items), 256 threads (8 warps x 16 weight rows)
-__global__ void __launch_bounds__(256) k_expert_w1_w(const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
+__global__ void __launch_bounds__(256, 2) k_expert_w1_w(const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
                                                       const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
                                                       const __nv_bfloat16* __restrict__ zb, const uint8_t* __restrict__ e8p, int K10,
                                                       float* __restrict__ h) {
@@ -60,12 +60,12 @@ __global__ void __launch_bounds__(256) k_expert_w1_w(const ExpDesc* __restrict__
     constexpr int ROWS = 4096, COLS = 768;
     const int it = blockIdx.y;
     if (it >= *ng) return;
-    extern __shared__ __align__(16) _Float16 xs_w1[];  // dynamic: GPC=48 needs 74 KiB, over the 64 KiB static limit
+    extern __shared__ __align__(16) _Float16 xs_w1[];  // dynamic: NCX_GPC_EFF=16 rows (24.8 KiB) fits the gfx12 64 KiB LDS
     const int cnt = wl_c[it], s0 = wl_s[it];
     const ExpDesc d = tab[wl_e[it]];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, n = lane & 15, hh = lane >> 4;
     if (warp < COLS / 128) {  // warp w owns latent chunk w of every token row
-        for (int q = 0; q < NCX_GPC; ++q) {
+        for (int q = 0; q < NCX_GPC_EFF; ++q) {  // items are capped at NCX_GPC_EFF pairs on HIP (see grouped.inc)
             float v[4] = {0.f, 0.f, 0.f, 0.f};
             if (q < cnt) {
                 const int tok = order[s0 + q] / K10;
@@ -119,7 +119,7 @@ __global__ void __launch_bounds__(256) k_expert_w2_w(const ExpDesc* __restrict__
     constexpr int ROWS = 768, COLS = 4096;
     const int it = blockIdx.y;
     if (it >= *ng) return;
-    extern __shared__ __align__(16) _Float16 xs_w2[];  // dynamic: GPC=32 needs 66 KiB, over the 64 KiB static limit
+    extern __shared__ __align__(16) _Float16 xs_w2[];  // dynamic: NCX_GPC_EFF=16 rows (33 KiB) fits the gfx12 64 KiB LDS
     const int cnt = wl_c[it], s0 = wl_s[it];
     const ExpDesc d = tab[wl_e[it]];
     const uint8_t* base = d.base + d.w2off;
@@ -130,7 +130,7 @@ __global__ void __launch_bounds__(256) k_expert_w2_w(const ExpDesc* __restrict__
     #pragma unroll 1
     for (int kt = 0; kt < COLS / 1024; ++kt) {
         __syncthreads();
-        for (int i = threadIdx.x; i < NCX_GPC * 256; i += 256) {  // 16 rows x 256 float4
+        for (int i = threadIdx.x; i < NCX_GPC_EFF * 256; i += 256) {  // 16 rows x 256 float4
             const int q = i >> 8, c4 = i & 255;
             float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
             if (q < cnt) v = *reinterpret_cast<const float4*>(abuf + (size_t)order[s0 + q] * COLS + kt * 1024 + c4 * 4);
@@ -399,7 +399,7 @@ int g_zq_dp_cap = 0;
 inline void launch_i8_w1_dp(const ExpDesc* tab, const int* order, const int* wl_e, const int* wl_s,
                             const int* wl_c, const int* ng, const __nv_bfloat16* z, const uint8_t* e8p,
                             int K10, float* h, int need2, int T, cudaStream_t st) {
-    constexpr int NT = NCX_GPC / 8;
+    constexpr int NT = NCX_GPC_EFF / 8;  // items are capped at NCX_GPC_EFF pairs on HIP (64 KiB LDS)
     const size_t smem1 = (size_t)(8 * NT) * NCX_I8_XS1 * 2 + (8 * NT) * 8 * sizeof(float) + 4096 * sizeof(uint32_t);
     static bool attr_set = false;
     if (!attr_set) {
@@ -416,5 +416,6 @@ inline void launch_i8_w1_dp(const ExpDesc* tab, const int* order, const int* wl_
     }
     k_zq_hip<<<T, 192, 0, st>>>(z, g_zq_dp, g_zs_dp);
     k_i8_w1_dp<NT><<<dim3(4096 / 128, need2), 256, smem1, st>>>(tab, order, wl_e, wl_s, wl_c, ng, g_zq_dp, g_zs_dp, e8p, K10, h);
+    if (cudaGetLastError() != cudaSuccess) { std::fprintf(stderr, "ncx: i8dp W1 launch failed (smem %zu B over device limit)\n", smem1); std::abort(); }
 }
 }  // namespace ncx_i8d

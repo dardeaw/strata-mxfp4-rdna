@@ -2048,7 +2048,12 @@ __global__ void __launch_bounds__(256) k_gdp_wy_gramfactor(GdpWyBlock* __restric
     GdpWyBlock& z = blocks[blockIdx.x];
     extern __shared__ __align__(16) float smem_gf[];
     float* sg = smem_gf;                       // gram [128][97]
-    float* qt = smem_gf + 128 * 97;            // qk tile [32][128]
+    float* qt = smem_gf;                       // qk tile [32][128]; OVERLAYS sg: qt is dead once the
+                                               // accumulation loop ends and sg is written only after it
+                                               // (syncthreads between), so the union is 128*97 floats.
+                                               // The disjoint layout asked for 66048 B dynamic + 4224 B
+                                               // static > the RDNA4 64 KiB LDS, and the launch failed
+                                               // silently (zero gram -> zero WY output).
     __shared__ float gsel[32][33];
     const int id = threadIdx.x;
     if (id < 32) {
@@ -2059,15 +2064,20 @@ __global__ void __launch_bounds__(256) k_gdp_wy_gramfactor(GdpWyBlock* __restric
         }
         gsel[id][0] = f;
     }
-    // gram[a][b] = sum_k qk[k][a] * qk[k][b]  (a<128, b<96), register-accumulated per output
+    // gram[a][b] = sum_k qk[a][k] * qk[b][k]  (a<128, b<96), register-accumulated per output.
+    // This is the SGEMM gram's semantics (qk * qk^T truncated to 96 columns); the previous
+    // sum_k qk[k][a]*qk[k][b] computed qk^T * qk instead -- a different matrix, so the fused
+    // path never matched the recurrence even where it launched. qt is the [128][32] k-tile
+    // swizzled by (kk ^ (a&31)) so both the coalesced load and the accumulation stay
+    // conflict-free (a plain [128][32] tile makes the b-side reads 32-way conflicted).
     {
         float acc96[48];
         #pragma unroll
         for (int u = 0; u < 48; ++u) acc96[u] = 0.f;
         for (int kb = 0; kb < 128; kb += 32) {
-            for (int i = id; i < 32 * 128; i += 256) {
-                const int kk = kb + (i >> 7), cc = i & 127;
-                qt[(i >> 7) * 128 + cc] = z.qk[kk][cc];
+            for (int i = id; i < 128 * 32; i += 256) {
+                const int a = i >> 5, kk = i & 31;
+                qt[a * 32 + (kk ^ (a & 31))] = z.qk[a][kb + kk];
             }
             __syncthreads();
             #pragma unroll
@@ -2076,7 +2086,8 @@ __global__ void __launch_bounds__(256) k_gdp_wy_gramfactor(GdpWyBlock* __restric
                 if (idx < 128 * 96) {
                     const int a = idx / 96, b = idx % 96;
                     #pragma unroll
-                    for (int kk = 0; kk < 32; ++kk) acc96[u] = fmaf(qt[kk * 128 + a], qt[kk * 128 + b], acc96[u]);
+                    for (int kk = 0; kk < 32; ++kk)
+                        acc96[u] = fmaf(qt[a * 32 + (kk ^ (a & 31))], qt[b * 32 + (kk ^ (b & 31))], acc96[u]);
                 }
             }
             __syncthreads();
@@ -2425,20 +2436,33 @@ bool nc_gdp_wy_prefill(cublasHandle_t cublas, void* workspace, size_t workspace_
 
         GdpWyBlock* z = blocks;
         {
-            static const bool wy_fuse = [] {
+            static bool wy_fuse = [] {
                 const char* v = std::getenv("NCX_WY_FUSE");
                 if (v) return std::atoi(v) != 0;
 #if defined(STRATA_USE_HIP)
-                return true;  // measured faster on gfx1201 (RX 9070); NCX_WY_FUSE=0 keeps the SGEMM path
+                // Fused kernel needs 128*97 floats of dynamic smem (+ 32*33 static gsel): only
+                // take it where the device opt-in limit covers both (RDNA4 LDS is 64 KiB total).
+                hipDeviceProp_t prop{};
+                if (hipGetDeviceProperties(&prop, 0) != hipSuccess) return false;
+                const size_t need = (size_t)(128 * 97 + 32 * 33) * sizeof(float);
+                return (size_t)prop.sharedMemPerBlockOptin >= need;
 #else
                 return false;
 #endif
             }();
             if (wy_fuse) {
-                const size_t gf_smem = (size_t)(128 * 97 + 32 * 128) * sizeof(float);
+                const size_t gf_smem = (size_t)(128 * 97) * sizeof(float);
                 static bool gf_attr = false;
                 if (!gf_attr) { cudaFuncSetAttribute(k_gdp_wy_gramfactor, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)gf_smem); gf_attr = true; }
                 k_gdp_wy_gramfactor<<<count, 256, gf_smem, stream>>>(z);
+                if (cudaGetLastError() != cudaSuccess) {
+                    // Never trust a silent launch failure here (it zeroes the whole WY output):
+                    // fall back to the SGEMM gram + factor path for good.
+                    wy_fuse = false;
+                    if (mm(128, 96, 128, &z->qk[0][0], 128, &z->qk[0][0], 128, &z->gram[0][0], 96, count, true, false, false) != CUBLAS_STATUS_SUCCESS)
+                        return false;
+                    k_gdp_wy_factor<<<count, 256, 0, stream>>>(z);
+                }
             } else {
                 if (mm(128, 96, 128, &z->qk[0][0], 128, &z->qk[0][0], 128, &z->gram[0][0], 96, count, true, false, false) != CUBLAS_STATUS_SUCCESS)
                     return false;
