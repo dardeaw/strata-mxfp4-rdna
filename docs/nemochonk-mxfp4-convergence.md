@@ -98,3 +98,9 @@ were backported to build on ROCm 7.2 — see the HIP build fixes on the branch).
     GDP recurrence 17%, trunk GEMM 12%.
 - UD-Q4_K_XL vs MXFP4_MOE GGUF on the nc engine: identical within noise
   (pp2048 ~440, tg ~55-59; MTP tg ~67-78 at 75% acceptance).
+- gfx12 WMMA tiled MQA (HIP port of the CUDA-only tiled kernel): mixer_dsa
+  0.086 -> 0.034 ms/token; pp4096 ~2540, pp32768 ~2735 tok/s. DSA sub-split:
+  in-proj 1%, indexer 2%, attention itself is the rest.
+- Still open for 3200: GDP recurrence chunking on HIP (WY SGEMM phases are
+  launch-bound; recurrence ≈ WY measured), INT8 grouped experts on HIP
+  (CUDA-only today), and host-sync overlap in the pool layer step.
