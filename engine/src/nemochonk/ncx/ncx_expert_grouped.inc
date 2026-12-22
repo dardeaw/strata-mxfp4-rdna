@@ -382,7 +382,16 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
                     }
                 }
                 k_tok_act8_i8_prep<<<g_cur_T, 192, 0, st>>>(sc.z, g_cur_T, g_act8i, g_act8i_sc);
-                k_expert_w1_i8<<<dim3(4096 / 256, need2), 512, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, g_act8i, g_act8i_sc, e8p, K10, g_cur_T, sc.h);
+                static const int mx_spec1 = std::getenv("NCX_MX_SPEC") ? std::atoi(std::getenv("NCX_MX_SPEC")) : 0;
+                if (mx_spec1 == 1) {
+                    k_expert_w1_mx_i8<false><<<dim3(4096 / 256, need2), 512, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, g_act8i, g_act8i_sc, K10, g_cur_T, sc.h);
+                    k_expert_w1_i8<<<dim3(4096 / 256, need2), 512, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, g_act8i, g_act8i_sc, e8p, K10, g_cur_T, sc.h, 1);
+                } else if (mx_spec1 >= 2) {
+                    k_expert_w1_mx_i8<true><<<dim3(4096 / 256, need2), 512, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, g_act8i, g_act8i_sc, K10, g_cur_T, sc.h);
+                    k_expert_w1_i8<<<dim3(4096 / 256, need2), 512, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, g_act8i, g_act8i_sc, e8p, K10, g_cur_T, sc.h, 1);
+                } else {
+                    k_expert_w1_i8<<<dim3(4096 / 256, need2), 512, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, g_act8i, g_act8i_sc, e8p, K10, g_cur_T, sc.h, 0);
+                }
             } else if (grp_fp8) {
                 static uint8_t* g_act8 = nullptr;
                 static float* g_act8_sc = nullptr;
@@ -490,7 +499,16 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
             }
             k_expert_w2_i4<<<dim3(768 / 256, need2), 512, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, g_abuf4i, g_abuf4i_sc, g_e8p_i4_2, g_e8p_i4_sc_2, sc.y);
         } else if (grp_i8_w2) {
-            k_expert_w2_i8<<<dim3(768 / 256, need2), 512, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, g_abuf8i, g_abuf8i_sc, e8p, sc.y);
+            static const int mx_spec2 = std::getenv("NCX_MX_SPEC") ? std::atoi(std::getenv("NCX_MX_SPEC")) : 0;
+            if (mx_spec2 == 1) {
+                k_expert_w2_mx_i8<false><<<dim3(768 / 256, need2), 512, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, g_abuf8i, g_abuf8i_sc, sc.y);
+                k_expert_w2_i8<<<dim3(768 / 256, need2), 512, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, g_abuf8i, g_abuf8i_sc, e8p, sc.y, 1);
+            } else if (mx_spec2 >= 2) {
+                k_expert_w2_mx_i8<true><<<dim3(768 / 256, need2), 512, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, g_abuf8i, g_abuf8i_sc, sc.y);
+                k_expert_w2_i8<<<dim3(768 / 256, need2), 512, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, g_abuf8i, g_abuf8i_sc, e8p, sc.y, 1);
+            } else {
+                k_expert_w2_i8<<<dim3(768 / 256, need2), 512, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, g_abuf8i, g_abuf8i_sc, e8p, sc.y, 0);
+            }
         } else if (grp_fp8_w2) {
             k_expert_w2_fp8<<<dim3(768 / 256, need2), 512, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, g_abuf8, g_abuf8_sc, e8p, sc.y);
         } else if (grp_db2) {
