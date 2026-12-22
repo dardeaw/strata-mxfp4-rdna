@@ -163,3 +163,62 @@ Responses-compatible client)? See [Configuring Agent Clients](docs/AGENT_CLIENTS
 endpoint and auth, thinking controls, model-card sampling presets, repeated-history
 washing, and copy-paste client configurations that avoid the settings that make
 non-thinking models loop.
+
+---
+
+## NemoChonk-Nano-95B-A7B — RX 9070 16 GB (`gfx1201`, `v0.7.13`)
+
+Lossless `ncx` prefill/decode optimization milestone on Nobara Linux (RX 9070 16 GB, ROCm 7.2.4 / AMD clang 22.0.0git, `NemoChonk-Nano-95B-A7B-Compact.strata` + `DMTP5` + `Vision` on CPU).
+
+### Key Optimizations (`v0.7.13`)
+- **Lossless INT8 WMMA grouped experts (`NCX_GRP_I8=3`)**: `v_wmma_i32_16x16x16_iu8` across `DC_MX` / `DC_E8P` / `DC_S3`, 128-K pure `i32` accumulation for `DC_E8P`/`DC_S3`, 2 KiB `s_e8p[256]` resident in LDS with single scale load per 128-K step, and MLP load split (`0` register spills, `167 VGPR`).
+- **Per-token W1 activation deduplication**: `k_tok_act8_i8_prep` quantizes + FWHT-128 rotates each unique token once instead of `~10×` per pair (`flags=3` on 100% of `Compact.strata` experts).
+- **Compact WY recurrence (`NCX_WY_B16=1`, `NCX_FORCE_WY=1`)**: `GdpWyB16` (3.07× smaller than `GdpWyBlock`), fused BF16 WMMA `k_gdp_wy_b16_gfwu`, warp-local `d_gdp_wy_invert_warp<1|2|4|8>`, and `hh_outer` indexing fix in `k_gdp_wy_b16_prepare` (`GGUF T=77` `out_cos 0.103 → 0.9999896`).
+- **2D-parallel `conv1d` prefill**: `k_gdp_conv1d_silu_qkv_2d` + race-free state update (`g_conv`: `0.024 → 0.011 ms/tok`, **2.18×**).
+- **KV resident + `pp_begin` chunk upgrade (`NCX_KV_RESIDENT=32768`)**: keeps 8 DSA layers resident in VRAM with pinned-mapped host overflow; fixed `pp_begin` to re-borrow a larger chunk when a bigger prompt arrives after a shorter prefill-only request.
+- **Dual-stream PCIe overlap & stream priority (`NCX_PP_DEFER=1`, `NCX_PP_STAGE=192`, `NCX_ST_PRIO=1`, `NCX_TRUNK_I8=1`)**: `hipStreamCreateWithPriority` sets compute stream `st` to highest priority and copy stream `stc` to lowest priority, cutting VRAM/L2 contention during both prefill and decode (`g_rec`: `0.050 → 0.039 ms/tok`).
+- **Experimental W4A4 gate (`NCX_EXPERT_IU4=0` default OFF)**: `v_wmma_i32_16x16x32_iu4` path is kept gated off because `DC_E8P` + W4A4 activation quantization collapsed tool calling (`agent 0/8`, `long2k` repetition) while `NOCOPY` compute stayed flat (`0.333` vs `0.331 ms/tok`).
+
+### Champion Production Config (`perf.conf`)
+```ini
+[Service]
+Environment="NCX_GRP_DB=1"
+Environment="NCX_GRP_I8=3"
+Environment="NCX_FORCE_WY=1"
+Environment="NCX_WY=1"
+Environment="NCX_WY_B16=1"
+Environment="NCX_KV_RESIDENT=32768"
+Environment="NCX_PP_DEFER=1"
+Environment="NCX_PP_STAGE=192"
+Environment="NCX_ST_PRIO=1"
+Environment="NCX_TRUNK_I8=1"
+```
+
+### Results — RX 9070 16 GB (`gfx1201`)
+
+#### Direct `ncx bench` (`--ids 4096,32768`)
+| Metric | Handover Baseline | `v0.7.13` Champion | Speedup |
+|---|---:|---:|---:|
+| `pp4096` | — | **`2177.8 tok/s`** (`1.88s`) | — |
+| `pp32768` | `1894.3 tok/s` | **`2793.1 tok/s`** (`11.73s`) | **`+47.5%`** |
+| `NCX_PP_NOCOPY=1` ceiling (`pp32768`) | — | `2989.6 tok/s` (`10.96s`) | — |
+
+#### Live `bench_protocol.py` (`nemochonk-serve`, `ratio=5.069`, fresh run)
+| Prefill | `prompt_n` | `prefill_tps` | `prefill_ms` |
+|---|---:|---:|---:|
+| `pp2048` | `2046` | **`1603.2 tok/s`** | `1276.2 ms` |
+| `pp4096` | `4055` | **`2145.3 tok/s`** | `1890.1 ms` |
+| `pp8192` | `8203` | **`2186.0 tok/s`** | `3752.5 ms` |
+| `pp16384` | `16263` | **`2367.9 tok/s`** | `6868.2 ms` |
+| `pp32768` | `32510` | **`2344.6 tok/s`** | `13866.1 ms` |
+
+| Decode Scenario | `temp` | `predicted_n` | `decode_tps` |
+|---|---:|---:|---:|
+| `prose` | `0.4` | `256` | **`58.7 tok/s`** |
+| `fib` | `0.4` | `256` | **`67.2 tok/s`** |
+| `json` | `0.0` | `43` | **`49.9 tok/s`** |
+| `code` | `0.0` | `128` | **`58.5 tok/s`** |
+| `repeat` | `0.0` | `256` | **`129.3 tok/s`** |
+
+- **Agent suite**: **`8/8 ok=True`**
+- **Live smoke**: `factual='Paris'`, `long2k='Dog'`, `tool=read_file` (`finish: tool_calls`), `vision` `64×64` `'Red'` / `'Blue'`

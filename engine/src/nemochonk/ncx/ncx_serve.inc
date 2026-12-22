@@ -53,6 +53,15 @@ static void ncx_ckpt_save(Engine& e, NcxCkpt& c) {
 
 static void ncx_ckpt_restore(Engine& e, const NcxCkpt& c) {
     size_t off = 0;
+    if (e.kv_res_cap > 0 && (int)c.toks.size() > e.kv_res_cap) {
+        for (auto& l : e.L) {
+            if (l.mixer != 2) continue;
+            l.dsa.kv_spilled = true;
+            l.dsa.kc = l.dsa.kc_hdev;
+            l.dsa.vc = l.dsa.vc_hdev;
+            l.dsa.ikc = l.dsa.ikc_hdev;
+        }
+    }
     for (auto& l : e.L) {
         if (l.mixer != 1) continue;
         const uint8_t* b = c.blob.data() + off;
@@ -240,6 +249,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             // vision: every image -> merged-grid embeddings, concatenated in the order of the [IMG] (id 10) placeholders of the prompt
             if (!vis) { std::printf("ERR images_not_enabled (start with --vision PACK)\n"); std::fflush(stdout); continue; }
             std::vector<uint16_t> all;
+            std::vector<size_t> img_counts;
             size_t total = 0;
             bool bad = false;
             for (auto& pth : image_paths) {
@@ -252,12 +262,28 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                     bad = true;
                     break;
                 }
-                total += (size_t)gh * (size_t)gw;
+                const size_t cnt = (size_t)gh * (size_t)gw;
+                img_counts.push_back(cnt);
+                total += cnt;
                 all.insert(all.end(), emb.begin(), emb.end());
             }
             if (bad) { std::fflush(stdout); continue; }
             size_t n10 = 0;
             for (int t : ids) n10 += (t == 10);
+            if (n10 == img_counts.size() && n10 != total) {
+                std::vector<int> exp_ids;
+                exp_ids.reserve(ids.size() + total);
+                size_t k = 0;
+                for (int t : ids) {
+                    if (t == 10 && k < img_counts.size()) {
+                        exp_ids.insert(exp_ids.end(), img_counts[k++], 10);
+                    } else {
+                        exp_ids.push_back(t);
+                    }
+                }
+                ids.swap(exp_ids);
+                n10 = total;
+            }
             if (n10 != total) { std::printf("ERR image_token_count %zu placeholders vs %zu image tokens\n", n10, total); std::fflush(stdout); continue; }
             e.img_emb.swap(all);
             e.img_count = total;
@@ -298,7 +324,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         int o = reused;
         bool stopped = false;
         double last_pp = t0;
-        const int ppc = (mtp_live || has_img) ? tmax : e.pp_begin(n - o, tmax);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
+        const int ppc = has_img ? tmax : e.pp_begin(n - o, tmax);  // sp-pp-pool: keep big prefill chunks even with DMTP5 live (mtp_kv_only sliced to tmax below)
         while (o < n) {
             int T = std::min(ppc, n - o);
             const int to4k = 4096 - (o % 4096);
@@ -308,7 +334,10 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (mtp_live) {
                 Engine::Mtp& mm = e.mtp;
                 if (have_prev) { int t0i = ids[(size_t)o]; mtp_kv_only(e, &t0i, mm.h_prev, 1); }
-                if (T > 1) mtp_kv_only(e, ids.data() + o + 1, e.d_final_h, T - 1);
+                for (int mo = 1; mo < T; mo += tmax) {
+                    const int mc = std::min(tmax, T - mo);
+                    mtp_kv_only(e, ids.data() + o + mo, e.d_final_h + (size_t)(mo - 1) * H, mc);
+                }
                 CK(cudaMemcpyAsync(mm.h_prev, e.d_final_h + (size_t)(T - 1) * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
                 have_prev = true;
             }

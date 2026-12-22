@@ -335,11 +335,74 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
                 g_act16_cap = np + 128;
                 if (cudaMalloc(&g_act16, (size_t)g_act16_cap * 768 * sizeof(_Float16)) != cudaSuccess) { cudaGetLastError(); g_act16 = nullptr; g_act16_cap = 0; return false; }
             }
-            k_group_act16_prep<<<np, 192, 0, st>>>(tab, d_ids, g_gs.order, sc.z, K10, g_act16);
+            static const bool grp_fp8 = (std::getenv("NCX_GRP_FP8") != nullptr && (std::atoi(std::getenv("NCX_GRP_FP8")) & 1) != 0);
             static const bool grp_persist = std::getenv("NCX_GRP_PERSIST") != nullptr;
             static const bool grp_stage = std::getenv("NCX_GRP_STAGE_W1") != nullptr || std::getenv("NCX_GRP_STAGE") != nullptr;
+            static const bool grp_db = std::getenv("NCX_GRP_DB") != nullptr;
             static int* g_pcounter = nullptr;
-            if (grp_stage) {
+            static const bool grp_iu4 = (std::getenv("NCX_EXPERT_IU4") != nullptr && std::atoi(std::getenv("NCX_EXPERT_IU4")) != 0);
+            static uint32_t* g_e8p_i4 = nullptr;
+            static float* g_e8p_i4_sc = nullptr;
+            static const uint8_t* g_e8p_i4_src = nullptr;
+            if (grp_iu4 && e8p != g_e8p_i4_src) {
+                if (!g_e8p_i4) cudaMalloc(&g_e8p_i4, 256 * sizeof(uint32_t));
+                if (!g_e8p_i4_sc) cudaMalloc(&g_e8p_i4_sc, sizeof(float));
+                k_e8p_i4_init<<<1, 256, 0, st>>>(e8p, g_e8p_i4, g_e8p_i4_sc);
+                g_e8p_i4_src = e8p;
+            }
+            static const bool grp_i8 = (std::getenv("NCX_GRP_I8") != nullptr && (std::atoi(std::getenv("NCX_GRP_I8")) & 1) != 0);
+            if (grp_iu4) {
+                static uint8_t* g_act4i = nullptr;
+                static float* g_act4i_sc = nullptr;
+                static int g_act4i_cap = 0;
+                const int need_p4 = 2 * g_cur_T + 128;
+                if (need_p4 > g_act4i_cap) {
+                    if (g_act4i) cudaFree(g_act4i);
+                    if (g_act4i_sc) cudaFree(g_act4i_sc);
+                    g_act4i_cap = need_p4 + 512;
+                    if (cudaMalloc(&g_act4i, (size_t)g_act4i_cap * 384) != cudaSuccess ||
+                        cudaMalloc(&g_act4i_sc, (size_t)g_act4i_cap * 6 * sizeof(float)) != cudaSuccess) {
+                        cudaGetLastError(); g_act4i_cap = 0; return false;
+                    }
+                }
+                k_tok_act4_i4_prep<<<g_cur_T, 192, 0, st>>>(sc.z, g_cur_T, g_act4i, g_act4i_sc);
+                k_expert_w1_i4<<<dim3(4096 / 256, need2), 512, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, g_act4i, g_act4i_sc, g_e8p_i4, g_e8p_i4_sc, K10, g_cur_T, sc.h);
+            } else if (grp_i8) {
+                static int8_t* g_act8i = nullptr;
+                static float* g_act8i_sc = nullptr;
+                static int g_act8i_cap = 0;
+                const int need_p = std::max(2 * g_cur_T + 128, g_cur_T * 2 + 128);
+                if (need_p > g_act8i_cap) {
+                    if (g_act8i) cudaFree(g_act8i);
+                    if (g_act8i_sc) cudaFree(g_act8i_sc);
+                    g_act8i_cap = need_p + 512;
+                    if (cudaMalloc(&g_act8i, (size_t)g_act8i_cap * 768) != cudaSuccess ||
+                        cudaMalloc(&g_act8i_sc, (size_t)g_act8i_cap * 6 * sizeof(float)) != cudaSuccess) {
+                        cudaGetLastError(); g_act8i_cap = 0; return false;
+                    }
+                }
+                k_tok_act8_i8_prep<<<g_cur_T, 192, 0, st>>>(sc.z, g_cur_T, g_act8i, g_act8i_sc);
+                k_expert_w1_i8<<<dim3(4096 / 256, need2), 512, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, g_act8i, g_act8i_sc, e8p, K10, g_cur_T, sc.h);
+            } else if (grp_fp8) {
+                static uint8_t* g_act8 = nullptr;
+                static float* g_act8_sc = nullptr;
+                static int g_act8_cap = 0;
+                if (np + 128 > g_act8_cap) {
+                    if (g_act8) cudaFree(g_act8);
+                    if (g_act8_sc) cudaFree(g_act8_sc);
+                    g_act8_cap = np + 512;
+                    if (cudaMalloc(&g_act8, (size_t)g_act8_cap * 768) != cudaSuccess ||
+                        cudaMalloc(&g_act8_sc, (size_t)g_act8_cap * 6 * sizeof(float)) != cudaSuccess) {
+                        cudaGetLastError(); g_act8_cap = 0; return false;
+                    }
+                }
+                k_group_act8_prep<<<np, 192, 0, st>>>(tab, d_ids, g_gs.order, sc.z, K10, g_act8, g_act8_sc);
+                k_expert_w1_fp8<<<dim3(4096 / 256, need2), 512, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, g_act8, g_act8_sc, e8p, K10, sc.h);
+            } else {
+            k_group_act16_prep<<<np, 192, 0, st>>>(tab, d_ids, g_gs.order, sc.z, K10, g_act16);
+            if (grp_db) {
+                k_expert_w1_w56db<<<dim3(4096 / 256, need2), 512, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, g_act16, e8p, K10, sc.h);
+            } else if (grp_stage) {
                 k_expert_w1_w56s<<<dim3(4096 / 256, need2), 512, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, g_act16, e8p, K10, sc.h);
             } else if (grp_persist) {
                 if (!g_pcounter && cudaMalloc(&g_pcounter, sizeof(int)) != cudaSuccess) { cudaGetLastError(); return false; }
@@ -347,6 +410,7 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
                 k_expert_w1_w56p<<<dim3(64, 1), 512, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, g_act16, e8p, K10, sc.h, g_pcounter);  // flat persistent grid; work unit = item x row-block(16)
             } else {
                 k_expert_w1_w56<<<dim3(4096 / 256, need2), 512, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, g_act16, e8p, K10, sc.h);
+            }
             }
             if (cudaGetLastError() != cudaSuccess) return false;  // launch failed: caller falls back to the per-pair path
         }
@@ -361,12 +425,77 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
     }
     k_expert_w2_m<<<dim3(768 / 64, need2), 256, smem2, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.a, e8p, sc.y, bw ? 1 : 0);
 #else
-    k_expert_act16<<<dim3(4096 / 128, np), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, reinterpret_cast<_Float16*>(sc.a));
+    static const bool grp_fp8_a2 = (std::getenv("NCX_GRP_FP8") != nullptr && (std::atoi(std::getenv("NCX_GRP_FP8")) & 2) != 0);
+    uint8_t* g_abuf8 = reinterpret_cast<uint8_t*>(sc.a);
+    static float* g_abuf8_sc = nullptr;
+    static int g_abuf8_cap = 0;
+    static const bool grp_i8_a2 = (std::getenv("NCX_GRP_I8") != nullptr && (std::atoi(std::getenv("NCX_GRP_I8")) & 2) != 0);
+    int8_t* g_abuf8i = reinterpret_cast<int8_t*>(sc.a);
+    static float* g_abuf8i_sc = nullptr;
+    static int g_abuf8i_cap = 0;
+    static const bool grp_iu4_w2 = (std::getenv("NCX_EXPERT_IU4") != nullptr && std::atoi(std::getenv("NCX_EXPERT_IU4")) != 0);
+    static uint8_t* g_abuf4i = nullptr;
+    static float* g_abuf4i_sc = nullptr;
+    static int g_abuf4i_cap = 0;
+    if (grp_iu4_w2) {
+        const int need_p2 = std::max(np + 128, g_cur_T * K10 + 128);
+        if (need_p2 > g_abuf4i_cap) {
+            if (g_abuf4i) cudaFree(g_abuf4i);
+            if (g_abuf4i_sc) cudaFree(g_abuf4i_sc);
+            g_abuf4i_cap = need_p2 + 512;
+            if (cudaMalloc(&g_abuf4i, (size_t)g_abuf4i_cap * 2048) != cudaSuccess ||
+                cudaMalloc(&g_abuf4i_sc, (size_t)g_abuf4i_cap * 32 * sizeof(float)) != cudaSuccess) {
+                cudaGetLastError(); g_abuf4i_cap = 0; return false;
+            }
+        }
+        k_expert_act4_i4<<<dim3(4096 / 128, np), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, g_abuf4i, g_abuf4i_sc);
+    } else if (grp_i8_a2) {
+        const int need_p2 = std::max(np + 128, g_cur_T * K10 + 128);
+        if (need_p2 > g_abuf8i_cap) {
+            if (g_abuf8i_sc) cudaFree(g_abuf8i_sc);
+            g_abuf8i_cap = need_p2 + 512;
+            if (cudaMalloc(&g_abuf8i_sc, (size_t)g_abuf8i_cap * 32 * sizeof(float)) != cudaSuccess) {
+                cudaGetLastError(); g_abuf8i_cap = 0; return false;
+            }
+        }
+        k_expert_act8_i8<<<dim3(4096 / 128, np), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, g_abuf8i, g_abuf8i_sc);
+    } else if (grp_fp8_a2) {
+        if (np + 128 > g_abuf8_cap) {
+            if (g_abuf8_sc) cudaFree(g_abuf8_sc);
+            g_abuf8_cap = np + 512;
+            if (cudaMalloc(&g_abuf8_sc, (size_t)g_abuf8_cap * 32 * sizeof(float)) != cudaSuccess) {
+                cudaGetLastError(); g_abuf8_cap = 0; return false;
+            }
+        }
+        k_expert_act8<<<dim3(4096 / 128, np), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, g_abuf8, g_abuf8_sc);
+    } else {
+        k_expert_act16<<<dim3(4096 / 128, np), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, reinterpret_cast<_Float16*>(sc.a));
+    }
     {
         static const bool grp_persist2 = std::getenv("NCX_GRP_PERSIST") != nullptr;
         static const bool grp_stage2 = std::getenv("NCX_GRP_STAGE_W2") != nullptr || std::getenv("NCX_GRP_STAGE") != nullptr;
+        static const bool grp_fp8_w2 = (std::getenv("NCX_GRP_FP8") != nullptr && (std::atoi(std::getenv("NCX_GRP_FP8")) & 2) != 0);
+        static const bool grp_db2 = std::getenv("NCX_GRP_DB") != nullptr;
         static int* g_pcounter2 = nullptr;
-        if (grp_stage2) {
+        static const bool grp_i8_w2 = (std::getenv("NCX_GRP_I8") != nullptr && (std::atoi(std::getenv("NCX_GRP_I8")) & 2) != 0);
+        if (grp_iu4_w2) {
+            static uint32_t* g_e8p_i4_2 = nullptr;
+            static float* g_e8p_i4_sc_2 = nullptr;
+            static const uint8_t* g_e8p_i4_src_2 = nullptr;
+            if (e8p != g_e8p_i4_src_2) {
+                if (!g_e8p_i4_2) cudaMalloc(&g_e8p_i4_2, 256 * sizeof(uint32_t));
+                if (!g_e8p_i4_sc_2) cudaMalloc(&g_e8p_i4_sc_2, sizeof(float));
+                k_e8p_i4_init<<<1, 256, 0, st>>>(e8p, g_e8p_i4_2, g_e8p_i4_sc_2);
+                g_e8p_i4_src_2 = e8p;
+            }
+            k_expert_w2_i4<<<dim3(768 / 256, need2), 512, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, g_abuf4i, g_abuf4i_sc, g_e8p_i4_2, g_e8p_i4_sc_2, sc.y);
+        } else if (grp_i8_w2) {
+            k_expert_w2_i8<<<dim3(768 / 256, need2), 512, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, g_abuf8i, g_abuf8i_sc, e8p, sc.y);
+        } else if (grp_fp8_w2) {
+            k_expert_w2_fp8<<<dim3(768 / 256, need2), 512, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, g_abuf8, g_abuf8_sc, e8p, sc.y);
+        } else if (grp_db2) {
+            k_expert_w2_w56db<<<dim3(768 / 256, need2), 512, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, reinterpret_cast<const _Float16*>(sc.a), e8p, sc.y);
+        } else if (grp_stage2) {
             k_expert_w2_w56s<<<dim3(768 / 256, need2), 512, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, reinterpret_cast<const _Float16*>(sc.a), e8p, sc.y);
         } else if (grp_persist2) {
             if (!g_pcounter2 && cudaMalloc(&g_pcounter2, sizeof(int)) != cudaSuccess) { cudaGetLastError(); return false; }
