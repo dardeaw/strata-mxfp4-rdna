@@ -928,6 +928,36 @@ __device__ __forceinline__ void sb_decode8_i8(int code, const SbRaw& r, ncx_gi8_
 #endif
 
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+__device__ __forceinline__ void sb_load_128k_mx(const uint8_t* __restrict__ base, int rows, int K,
+                                                int row, int sbi, int kg, int hh,
+                                                uint32_t (&aa)[8], float (&wsc)[4]) {
+    const uint8_t* p0 = base + (size_t)row * (K >> 1) + (size_t)sbi * 128 + (size_t)(16 * kg + hh) * 4;
+    const uint8_t* sc = base + (size_t)rows * (K >> 1) + (size_t)row * (K >> 5) + (size_t)sbi * 8 + 4 * kg;
+    // Single 4-byte load fetches all 4 ue8m0 scales for the 128-K step (instead of 8 byte loads!)
+    uint32_t sc4;
+    memcpy(&sc4, sc, 4);
+    // Issue all 8 uint32_t weight loads back-to-back (higher MLP, zero redundant address math)
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) aa[t] = *reinterpret_cast<const uint32_t*>(p0 + t * 8);
+    #pragma unroll
+    for (int tp = 0; tp < 4; ++tp) wsc[tp] = 0.5f * ue8m0_f((int)((sc4 >> (8 * tp)) & 0xFFu));
+}
+
+__device__ __forceinline__ void i8_pair_wmma_f32(const int8_t xs_row[][144],
+                                                 const ncx_gi8_v2i& b0, const ncx_gi8_v2i& b1, float wsc,
+                                                 int tp, int pt, int n, int hh, ncx_f8& facc) {
+    const int base_m = pt * 16;
+    const uint2 av0 = *reinterpret_cast<const uint2*>(&xs_row[base_m + n][32 * tp + 8 * hh]);
+    const uint2 av1 = *reinterpret_cast<const uint2*>(&xs_row[base_m + n][32 * tp + 16 + 8 * hh]);
+    ncx_gi8_v2i a0; a0[0] = (int32_t)av0.x; a0[1] = (int32_t)av0.y;
+    ncx_gi8_v2i a1; a1[0] = (int32_t)av1.x; a1[1] = (int32_t)av1.y;
+    ncx_gi8_v8i ia = {0, 0, 0, 0, 0, 0, 0, 0};
+    ia = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, true, b0, ia, false);
+    ia = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1, true, b1, ia, false);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) facc[i] = fmaf((float)ia[i], wsc, facc[i]);
+}
+
 __device__ __forceinline__ void sb_load_128k_i8(int code, const uint8_t* __restrict__ base, int rows, int K,
                                                 int row, int sbi, int kg, int hh,
                                                 const uint2* __restrict__ s_e8p, SbRaw (&rr)[8]) {
@@ -1130,7 +1160,7 @@ __device__ __forceinline__ void i8_pair_wmma_i32(const int8_t xs_row[][144],
 __global__ void __launch_bounds__(512, 1) k_expert_w1_i8(const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
                                                          const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
                                                          const int8_t* __restrict__ act8, const float* __restrict__ act_sc,
-                                                         const uint8_t* __restrict__ e8p, int K10, int T_tok, float* __restrict__ h) {
+                                                         const uint8_t* __restrict__ e8p, int K10, int T_tok, float* __restrict__ h, int skip_mx = 0) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
     constexpr int ROWS = 4096, COLS = 768, NSTEP = 6;
     constexpr int XST = 144;
@@ -1141,6 +1171,7 @@ __global__ void __launch_bounds__(512, 1) k_expert_w1_i8(const ExpDesc* __restri
     if (it >= *ng) return;
     const int cnt = wl_c[it], s0 = wl_s[it];
     const ExpDesc d = tab[wl_e[it]];
+    if (skip_mx && d.c1 == DC_MX) return;
     if (d.c1 == DC_E8P && threadIdx.x < 256) {
         s_e8p[threadIdx.x] = reinterpret_cast<const uint2*>(e8p)[threadIdx.x];
     }
@@ -1174,12 +1205,9 @@ __global__ void __launch_bounds__(512, 1) k_expert_w1_i8(const ExpDesc* __restri
             if (valid) nv = *reinterpret_cast<const uint4*>(ap + (step + 1) * 128);
             if (threadIdx.x < 64) nsc = (threadIdx.x < cnt) ? act_sc[(size_t)s_ord * NSTEP + (step + 1)] : 0.f;
         }
-        SbRaw rr[8];
-        sb_load_128k_i8(d.c1, d.base, ROWS, COLS, row, sbi, kg, hh, s_e8p, rr);
-
-        // t-outer: decode b0/b1 ONCE per 32-K group and reuse across all active pair-tiles!
-        // For DC_E8P / DC_S3, wsc is constant across the whole 128-K step (CTA-uniform), so accumulate pure i32 across all 4 pairs.
         if (d.c1 != DC_MX) {
+            SbRaw rr[8];
+            sb_load_128k_i8(d.c1, d.base, ROWS, COLS, row, sbi, kg, hh, s_e8p, rr);
             ncx_gi8_v8i ia0 = {0, 0, 0, 0, 0, 0, 0, 0};
             ncx_gi8_v8i ia1 = {0, 0, 0, 0, 0, 0, 0, 0};
             ncx_gi8_v8i ia2 = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -1212,16 +1240,42 @@ __global__ void __launch_bounds__(512, 1) k_expert_w1_i8(const ExpDesc* __restri
                 for (int i = 0; i < 8; ++i) acc[3][i] = fmaf((float)ia3[i], wsc_step * xss[cur][48 + 8 * hh + i], acc[3][i]);
             }
         } else {
+            // Fast DC_MX path: 1x uint32 scale load + 8x back-to-back weight loads + factored xss (4x fewer LDS scale reads!)
+            uint32_t mx_aa[8];
+            float mx_wsc[4];
+            sb_load_128k_mx(d.base, ROWS, COLS, row, sbi, kg, hh, mx_aa, mx_wsc);
+            ncx_f8 f0 = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+            ncx_f8 f1 = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+            ncx_f8 f2 = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+            ncx_f8 f3 = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
             #pragma unroll
             for (int tp = 0; tp < 4; ++tp) {
+                const uint32_t a0 = mx_aa[2 * tp];
+                const uint32_t a1 = mx_aa[2 * tp + 1];
                 ncx_gi8_v2i b0, b1;
-                float wsc0, wsc1;
-                sb_decode8_i8(d.c1, rr[2 * tp], b0, wsc0);
-                sb_decode8_i8(d.c1, rr[2 * tp + 1], b1, wsc1);
-                i8_pair_wmma(xs[cur], xss[cur], b0, b1, wsc0, tp, 0, n, hh, acc[0]);
-                if (cnt > 16) i8_pair_wmma(xs[cur], xss[cur], b0, b1, wsc0, tp, 1, n, hh, acc[1]);
-                if (cnt > 32) i8_pair_wmma(xs[cur], xss[cur], b0, b1, wsc0, tp, 2, n, hh, acc[2]);
-                if (cnt > 48) i8_pair_wmma(xs[cur], xss[cur], b0, b1, wsc0, tp, 3, n, hh, acc[3]);
+                b0[0] = (int32_t)e2m1x2_4(a0 & 0xFFFFu);
+                b0[1] = (int32_t)e2m1x2_4(a0 >> 16);
+                b1[0] = (int32_t)e2m1x2_4(a1 & 0xFFFFu);
+                b1[1] = (int32_t)e2m1x2_4(a1 >> 16);
+                const float w = mx_wsc[tp];
+                i8_pair_wmma_f32(xs[cur], b0, b1, w, tp, 0, n, hh, f0);
+                if (cnt > 16) i8_pair_wmma_f32(xs[cur], b0, b1, w, tp, 1, n, hh, f1);
+                if (cnt > 32) i8_pair_wmma_f32(xs[cur], b0, b1, w, tp, 2, n, hh, f2);
+                if (cnt > 48) i8_pair_wmma_f32(xs[cur], b0, b1, w, tp, 3, n, hh, f3);
+            }
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) acc[0][i] = fmaf(f0[i], xss[cur][8 * hh + i], acc[0][i]);
+            if (cnt > 16) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) acc[1][i] = fmaf(f1[i], xss[cur][16 + 8 * hh + i], acc[1][i]);
+            }
+            if (cnt > 32) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) acc[2][i] = fmaf(f2[i], xss[cur][32 + 8 * hh + i], acc[2][i]);
+            }
+            if (cnt > 48) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) acc[3][i] = fmaf(f3[i], xss[cur][48 + 8 * hh + i], acc[3][i]);
             }
         }
 
@@ -1245,7 +1299,7 @@ __global__ void __launch_bounds__(512, 1) k_expert_w1_i8(const ExpDesc* __restri
 __global__ void __launch_bounds__(512, 1) k_expert_w2_i8(const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
                                                          const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
                                                          const int8_t* __restrict__ abuf8, const float* __restrict__ abuf_sc,
-                                                         const uint8_t* __restrict__ e8p, float* __restrict__ y) {
+                                                         const uint8_t* __restrict__ e8p, float* __restrict__ y, int skip_mx = 0) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
     constexpr int ROWS = 768, COLS = 4096, NSTEP = 32;
     constexpr int XST = 144;
@@ -1256,6 +1310,7 @@ __global__ void __launch_bounds__(512, 1) k_expert_w2_i8(const ExpDesc* __restri
     if (it >= *ng) return;
     const int cnt = wl_c[it], s0 = wl_s[it];
     const ExpDesc d = tab[wl_e[it]];
+    if (skip_mx && d.c2 == DC_MX) return;
     if (d.c2 == DC_E8P && threadIdx.x < 256) {
         s_e8p[threadIdx.x] = reinterpret_cast<const uint2*>(e8p)[threadIdx.x];
     }
@@ -1288,12 +1343,9 @@ __global__ void __launch_bounds__(512, 1) k_expert_w2_i8(const ExpDesc* __restri
             if (valid) nv = *reinterpret_cast<const uint4*>(ap + (step + 1) * 128);
             if (threadIdx.x < 64) nsc = (threadIdx.x < cnt) ? abuf_sc[(size_t)s_ord * NSTEP + (step + 1)] : 0.f;
         }
-        SbRaw rr[8];
-        sb_load_128k_i8(d.c2, base, ROWS, COLS, row, sbi, kg, hh, s_e8p, rr);
-
-        // t-outer: decode b0/b1 ONCE per 32-K group and reuse across all active pair-tiles!
-        // For DC_E8P / DC_S3, wsc is constant across the whole 128-K step (CTA-uniform), so accumulate pure i32 across all 4 pairs.
         if (d.c2 != DC_MX) {
+            SbRaw rr[8];
+            sb_load_128k_i8(d.c2, base, ROWS, COLS, row, sbi, kg, hh, s_e8p, rr);
             ncx_gi8_v8i ia0 = {0, 0, 0, 0, 0, 0, 0, 0};
             ncx_gi8_v8i ia1 = {0, 0, 0, 0, 0, 0, 0, 0};
             ncx_gi8_v8i ia2 = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -1326,16 +1378,42 @@ __global__ void __launch_bounds__(512, 1) k_expert_w2_i8(const ExpDesc* __restri
                 for (int i = 0; i < 8; ++i) acc[3][i] = fmaf((float)ia3[i], wsc_step * xss[cur][48 + 8 * hh + i], acc[3][i]);
             }
         } else {
+            // Fast DC_MX path: 1x uint32 scale load + 8x back-to-back weight loads + factored xss (4x fewer LDS scale reads!)
+            uint32_t mx_aa[8];
+            float mx_wsc[4];
+            sb_load_128k_mx(base, ROWS, COLS, row, sbi, kg, hh, mx_aa, mx_wsc);
+            ncx_f8 f0 = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+            ncx_f8 f1 = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+            ncx_f8 f2 = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+            ncx_f8 f3 = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
             #pragma unroll
             for (int tp = 0; tp < 4; ++tp) {
+                const uint32_t a0 = mx_aa[2 * tp];
+                const uint32_t a1 = mx_aa[2 * tp + 1];
                 ncx_gi8_v2i b0, b1;
-                float wsc0, wsc1;
-                sb_decode8_i8(d.c2, rr[2 * tp], b0, wsc0);
-                sb_decode8_i8(d.c2, rr[2 * tp + 1], b1, wsc1);
-                i8_pair_wmma(xs[cur], xss[cur], b0, b1, wsc0, tp, 0, n, hh, acc[0]);
-                if (cnt > 16) i8_pair_wmma(xs[cur], xss[cur], b0, b1, wsc0, tp, 1, n, hh, acc[1]);
-                if (cnt > 32) i8_pair_wmma(xs[cur], xss[cur], b0, b1, wsc0, tp, 2, n, hh, acc[2]);
-                if (cnt > 48) i8_pair_wmma(xs[cur], xss[cur], b0, b1, wsc0, tp, 3, n, hh, acc[3]);
+                b0[0] = (int32_t)e2m1x2_4(a0 & 0xFFFFu);
+                b0[1] = (int32_t)e2m1x2_4(a0 >> 16);
+                b1[0] = (int32_t)e2m1x2_4(a1 & 0xFFFFu);
+                b1[1] = (int32_t)e2m1x2_4(a1 >> 16);
+                const float w = mx_wsc[tp];
+                i8_pair_wmma_f32(xs[cur], b0, b1, w, tp, 0, n, hh, f0);
+                if (cnt > 16) i8_pair_wmma_f32(xs[cur], b0, b1, w, tp, 1, n, hh, f1);
+                if (cnt > 32) i8_pair_wmma_f32(xs[cur], b0, b1, w, tp, 2, n, hh, f2);
+                if (cnt > 48) i8_pair_wmma_f32(xs[cur], b0, b1, w, tp, 3, n, hh, f3);
+            }
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) acc[0][i] = fmaf(f0[i], xss[cur][8 * hh + i], acc[0][i]);
+            if (cnt > 16) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) acc[1][i] = fmaf(f1[i], xss[cur][16 + 8 * hh + i], acc[1][i]);
+            }
+            if (cnt > 32) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) acc[2][i] = fmaf(f2[i], xss[cur][32 + 8 * hh + i], acc[2][i]);
+            }
+            if (cnt > 48) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) acc[3][i] = fmaf(f3[i], xss[cur][48 + 8 * hh + i], acc[3][i]);
             }
         }
 
@@ -2462,6 +2540,245 @@ __global__ void __launch_bounds__(512, 1) k_expert_w2_i4(const ExpDesc* __restri
 
         if (step + 1 < NSTEP) {
             *reinterpret_cast<uint2*>(&xs[nxt][arow][sc8]) = nv;
+            if (threadIdx.x < 64) xss[nxt][threadIdx.x] = nsc;
+            __syncthreads();
+        }
+    }
+    #pragma unroll
+    for (int pt = 0; pt < 4; ++pt) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int m = pt * 16 + 8 * hh + i;
+            if (m < cnt) y[(size_t)order[s0 + m] * ROWS + r0 + n] = acc[pt][i];
+        }
+    }
+#endif
+}
+
+// ============================================================================
+// Pure DC_MX specialized INT8 WMMA grouped kernels (NCX_MX_SPEC=1|2)
+// Removes s_e8p[256] LDS, E8P/S3 branches, and SbRaw rr[8] completely.
+// Template PRELOAD: cross-step double-buffered mx_aa[8] + mx_sc4 preload.
+// ============================================================================
+template <bool PRELOAD>
+__global__ void __launch_bounds__(512, 1) k_expert_w1_mx_i8(const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
+                                                            const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
+                                                            const int8_t* __restrict__ act8, const float* __restrict__ act_sc,
+                                                            int K10, int T_tok, float* __restrict__ h) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+    constexpr int ROWS = 4096, COLS = 768, NSTEP = 6;
+    constexpr int XST = 144;
+    const int it = blockIdx.y;
+    if (it >= *ng) return;
+    const ExpDesc d = tab[wl_e[it]];
+    if (d.c1 != DC_MX) return;
+
+    __shared__ __align__(16) int8_t xs[2][64][XST];
+    __shared__ float xss[2][64];
+    const int cnt = wl_c[it], s0 = wl_s[it];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, n = lane & 15, hh = lane >> 4;
+    const int r0 = blockIdx.x * 256 + warp * 16;
+    const int row = r0 + n;
+    const int arow = threadIdx.x >> 3, sc16 = (threadIdx.x & 7) * 16;
+    const bool valid = (arow < cnt);
+    const int ord = valid ? order[s0 + arow] : 0;
+    const int tok_off = (d.flags & 1) ? T_tok : 0;
+    const int8_t* ap = act8 + (size_t)(tok_off + ord / K10) * COLS + sc16;
+    const int s_ord = (threadIdx.x < cnt) ? (tok_off + order[s0 + threadIdx.x] / K10) : 0;
+
+    ncx_f8 acc[4];
+    #pragma unroll
+    for (int pt = 0; pt < 4; ++pt) acc[pt] = ncx_f8{0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+
+    {
+        uint4 v = valid ? *reinterpret_cast<const uint4*>(ap) : make_uint4(0u,0u,0u,0u);
+        *reinterpret_cast<uint4*>(&xs[0][arow][sc16]) = v;
+        if (threadIdx.x < 64) xss[0][threadIdx.x] = (threadIdx.x < cnt) ? act_sc[(size_t)s_ord * NSTEP] : 0.f;
+        __syncthreads();
+    }
+
+    uint32_t cur_aa[8]; float cur_wsc[4];
+    if constexpr (PRELOAD) sb_load_128k_mx(d.base, ROWS, COLS, row, 0, 0, hh, cur_aa, cur_wsc);
+
+    for (int step = 0; step < NSTEP; ++step) {
+        const int cur = step & 1, nxt = cur ^ 1;
+        const int sbi = step >> 1, kg = step & 1;
+        uint4 nv = make_uint4(0u,0u,0u,0u);
+        float nsc = 0.f;
+        uint32_t nxt_aa[8]; float nxt_wsc[4];
+        if (step + 1 < NSTEP) {
+            if (valid) nv = *reinterpret_cast<const uint4*>(ap + (step + 1) * 128);
+            if (threadIdx.x < 64) nsc = (threadIdx.x < cnt) ? act_sc[(size_t)s_ord * NSTEP + (step + 1)] : 0.f;
+            if constexpr (PRELOAD) sb_load_128k_mx(d.base, ROWS, COLS, row, (step + 1) >> 1, (step + 1) & 1, hh, nxt_aa, nxt_wsc);
+        }
+        uint32_t mx_aa[8]; float mx_wsc[4];
+        if constexpr (PRELOAD) {
+            #pragma unroll
+            for (int t = 0; t < 8; ++t) mx_aa[t] = cur_aa[t];
+            #pragma unroll
+            for (int tp = 0; tp < 4; ++tp) mx_wsc[tp] = cur_wsc[tp];
+        } else {
+            sb_load_128k_mx(d.base, ROWS, COLS, row, sbi, kg, hh, mx_aa, mx_wsc);
+        }
+
+        ncx_f8 f0 = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+        ncx_f8 f1 = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+        ncx_f8 f2 = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+        ncx_f8 f3 = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+        #pragma unroll
+        for (int tp = 0; tp < 4; ++tp) {
+            const uint32_t a0 = mx_aa[2 * tp], a1 = mx_aa[2 * tp + 1];
+            ncx_gi8_v2i b0, b1;
+            b0[0] = (int32_t)e2m1x2_4(a0 & 0xFFFFu);
+            b0[1] = (int32_t)e2m1x2_4(a0 >> 16);
+            b1[0] = (int32_t)e2m1x2_4(a1 & 0xFFFFu);
+            b1[1] = (int32_t)e2m1x2_4(a1 >> 16);
+            const float w = mx_wsc[tp];
+            i8_pair_wmma_f32(xs[cur], b0, b1, w, tp, 0, n, hh, f0);
+            if (cnt > 16) i8_pair_wmma_f32(xs[cur], b0, b1, w, tp, 1, n, hh, f1);
+            if (cnt > 32) i8_pair_wmma_f32(xs[cur], b0, b1, w, tp, 2, n, hh, f2);
+            if (cnt > 48) i8_pair_wmma_f32(xs[cur], b0, b1, w, tp, 3, n, hh, f3);
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) acc[0][i] = fmaf(f0[i], xss[cur][8 * hh + i], acc[0][i]);
+        if (cnt > 16) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) acc[1][i] = fmaf(f1[i], xss[cur][16 + 8 * hh + i], acc[1][i]);
+        }
+        if (cnt > 32) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) acc[2][i] = fmaf(f2[i], xss[cur][32 + 8 * hh + i], acc[2][i]);
+        }
+        if (cnt > 48) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) acc[3][i] = fmaf(f3[i], xss[cur][48 + 8 * hh + i], acc[3][i]);
+        }
+
+        if (step + 1 < NSTEP) {
+            if constexpr (PRELOAD) {
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) cur_aa[t] = nxt_aa[t];
+                #pragma unroll
+                for (int tp = 0; tp < 4; ++tp) cur_wsc[tp] = nxt_wsc[tp];
+            }
+            *reinterpret_cast<uint4*>(&xs[nxt][arow][sc16]) = nv;
+            if (threadIdx.x < 64) xss[nxt][threadIdx.x] = nsc;
+            __syncthreads();
+        }
+    }
+    #pragma unroll
+    for (int pt = 0; pt < 4; ++pt) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int m = pt * 16 + 8 * hh + i;
+            if (m < cnt) h[(size_t)order[s0 + m] * ROWS + r0 + n] = acc[pt][i];
+        }
+    }
+#endif
+}
+
+template <bool PRELOAD>
+__global__ void __launch_bounds__(512, 1) k_expert_w2_mx_i8(const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
+                                                            const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
+                                                            const int8_t* __restrict__ abuf8, const float* __restrict__ abuf_sc,
+                                                            float* __restrict__ y) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+    constexpr int ROWS = 768, COLS = 4096, NSTEP = 32;
+    constexpr int XST = 144;
+    const int it = blockIdx.y;
+    if (it >= *ng) return;
+    const ExpDesc d = tab[wl_e[it]];
+    if (d.c2 != DC_MX) return;
+
+    __shared__ __align__(16) int8_t xs[2][64][XST];
+    __shared__ float xss[2][64];
+    const int cnt = wl_c[it], s0 = wl_s[it];
+    const uint8_t* base = d.base + d.w2off;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, n = lane & 15, hh = lane >> 4;
+    const int r0 = blockIdx.x * 256 + warp * 16;
+    const int row = r0 + n;
+    const int arow = threadIdx.x >> 3, sc16 = (threadIdx.x & 7) * 16;
+    const bool valid = (arow < cnt);
+    const int ord = valid ? order[s0 + arow] : 0;
+    const int8_t* ap = abuf8 + (size_t)ord * COLS + sc16;
+    const int s_ord = (threadIdx.x < cnt) ? order[s0 + threadIdx.x] : 0;
+
+    ncx_f8 acc[4];
+    #pragma unroll
+    for (int pt = 0; pt < 4; ++pt) acc[pt] = ncx_f8{0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+
+    {
+        uint4 v = valid ? *reinterpret_cast<const uint4*>(ap) : make_uint4(0u,0u,0u,0u);
+        *reinterpret_cast<uint4*>(&xs[0][arow][sc16]) = v;
+        if (threadIdx.x < 64) xss[0][threadIdx.x] = (threadIdx.x < cnt) ? abuf_sc[(size_t)s_ord * NSTEP] : 0.f;
+        __syncthreads();
+    }
+
+    uint32_t cur_aa[8]; float cur_wsc[4];
+    if constexpr (PRELOAD) sb_load_128k_mx(base, ROWS, COLS, row, 0, 0, hh, cur_aa, cur_wsc);
+
+    for (int step = 0; step < NSTEP; ++step) {
+        const int cur = step & 1, nxt = cur ^ 1;
+        const int sbi = step >> 1, kg = step & 1;
+        uint4 nv = make_uint4(0u,0u,0u,0u);
+        float nsc = 0.f;
+        uint32_t nxt_aa[8]; float nxt_wsc[4];
+        if (step + 1 < NSTEP) {
+            if (valid) nv = *reinterpret_cast<const uint4*>(ap + (step + 1) * 128);
+            if (threadIdx.x < 64) nsc = (threadIdx.x < cnt) ? abuf_sc[(size_t)s_ord * NSTEP + (step + 1)] : 0.f;
+            if constexpr (PRELOAD) sb_load_128k_mx(base, ROWS, COLS, row, (step + 1) >> 1, (step + 1) & 1, hh, nxt_aa, nxt_wsc);
+        }
+        uint32_t mx_aa[8]; float mx_wsc[4];
+        if constexpr (PRELOAD) {
+            #pragma unroll
+            for (int t = 0; t < 8; ++t) mx_aa[t] = cur_aa[t];
+            #pragma unroll
+            for (int tp = 0; tp < 4; ++tp) mx_wsc[tp] = cur_wsc[tp];
+        } else {
+            sb_load_128k_mx(base, ROWS, COLS, row, sbi, kg, hh, mx_aa, mx_wsc);
+        }
+
+        ncx_f8 f0 = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+        ncx_f8 f1 = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+        ncx_f8 f2 = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+        ncx_f8 f3 = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+        #pragma unroll
+        for (int tp = 0; tp < 4; ++tp) {
+            const uint32_t a0 = mx_aa[2 * tp], a1 = mx_aa[2 * tp + 1];
+            ncx_gi8_v2i b0, b1;
+            b0[0] = (int32_t)e2m1x2_4(a0 & 0xFFFFu);
+            b0[1] = (int32_t)e2m1x2_4(a0 >> 16);
+            b1[0] = (int32_t)e2m1x2_4(a1 & 0xFFFFu);
+            b1[1] = (int32_t)e2m1x2_4(a1 >> 16);
+            const float w = mx_wsc[tp];
+            i8_pair_wmma_f32(xs[cur], b0, b1, w, tp, 0, n, hh, f0);
+            if (cnt > 16) i8_pair_wmma_f32(xs[cur], b0, b1, w, tp, 1, n, hh, f1);
+            if (cnt > 32) i8_pair_wmma_f32(xs[cur], b0, b1, w, tp, 2, n, hh, f2);
+            if (cnt > 48) i8_pair_wmma_f32(xs[cur], b0, b1, w, tp, 3, n, hh, f3);
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) acc[0][i] = fmaf(f0[i], xss[cur][8 * hh + i], acc[0][i]);
+        if (cnt > 16) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) acc[1][i] = fmaf(f1[i], xss[cur][16 + 8 * hh + i], acc[1][i]);
+        }
+        if (cnt > 32) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) acc[2][i] = fmaf(f2[i], xss[cur][32 + 8 * hh + i], acc[2][i]);
+        }
+        if (cnt > 48) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) acc[3][i] = fmaf(f3[i], xss[cur][48 + 8 * hh + i], acc[3][i]);
+        }
+
+        if (step + 1 < NSTEP) {
+            if constexpr (PRELOAD) {
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) cur_aa[t] = nxt_aa[t];
+                #pragma unroll
+                for (int tp = 0; tp < 4; ++tp) cur_wsc[tp] = nxt_wsc[tp];
+            }
+            *reinterpret_cast<uint4*>(&xs[nxt][arow][sc16]) = nv;
             if (threadIdx.x < 64) xss[nxt][threadIdx.x] = nsc;
             __syncthreads();
         }
