@@ -67,6 +67,7 @@ using bf16 = __nv_bfloat16;
 
 // --vram-reserve-mib N: VRAM left free for other programs (the app's "GPU memory for other apps"); < 0 = the arch table default (0.375 GiB)
 static double g_vram_reserve_mib = -1;
+static int g_kv_resident = 0;  // --kv-resident N / NCX_KV_RESIDENT=N (0 = all in VRAM)
 
 static double now_s() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -170,6 +171,10 @@ struct Dsa {
     bf16 *wk = nullptr, *wv = nullptr, *idx_wk = nullptr, *idx_wq_b = nullptr, *idx_wp = nullptr;
     bf16 *qn_w = nullptr, *qn_b = nullptr, *kn_w = nullptr, *kn_b = nullptr;
     bf16 *kc = nullptr, *vc = nullptr, *ikc = nullptr;
+    bf16 *kc_res = nullptr, *vc_res = nullptr, *ikc_res = nullptr;      // VRAM resident [kv_res_cap]
+    bf16 *kc_host = nullptr, *vc_host = nullptr, *ikc_host = nullptr;   // pinned-mapped host [max_ctx]
+    bf16 *kc_hdev = nullptr, *vc_hdev = nullptr, *ikc_hdev = nullptr;   // device ptr to *_host
+    bool kv_spilled = false;
 };
 struct Layer {
     int lid = 0, mixer = 0 /*0 none,1 gdp,2 dsa*/, ffn = 0 /*0 none,1 dense,2 moe*/, moe_slot = -1;
@@ -223,6 +228,7 @@ struct Engine {
     int max_ctx = 8192, Tmax = 512;
     ncx::KvArena kv_arena;      // elastic KV (NCX_ELASTIC_KV=1): mapped as the context grows, unmapped by reset()
     bool kv_elastic = false;
+    int kv_res_cap = 0;         // --kv-resident N when 0 < N < max_ctx (0 = plain full VRAM KV)
     size_t kv_logged = 0;
     cudaStream_t st = nullptr;
     cudaStream_t st2 = nullptr;  // nc-fastmtp: second stream of a decode window (ShortcutMoE overlap)
@@ -808,7 +814,12 @@ struct Engine {
         }
         if (want_hist) state += ngdp * (double)HIST_SLOTS * ((double)(DQ + DK + DV) * 3 * 2 + (double)GDP_HEADS * GDP_V * GDP_QK * 4);  // nc-fastmtp: verify-window state history
         state += ngdp * ((double)(DQ + DK + DV) * 3 * 2 + (double)GDP_HEADS * GDP_V * GDP_QK * 4);
-        if (!std::getenv("NCX_ELASTIC_KV")) state += ndsa * (double)max_ctx * (ATT_HD + ATT_HD + IDX_HD) * 2;  // elastic KV is mapped as the context grows
+        bool elastic_will_use = false;
+#if defined(STRATA_USE_HIP)
+        { const char* ek = std::getenv("NCX_ELASTIC_KV"); elastic_will_use = (ek != nullptr && ek[0] == '1') && ncx::ElasticBuf::supported(0); }
+#endif
+        const int kv_plan_ctx = (!elastic_will_use && g_kv_resident > 0 && g_kv_resident < max_ctx) ? g_kv_resident : max_ctx;
+        if (!elastic_will_use) state += ndsa * (double)kv_plan_ctx * (ATT_HD + ATT_HD + IDX_HD) * 2;  // elastic KV or --kv-resident reduces VRAM KV footprint
         const double T = Tmax;
         double sc = 0;
         sc += T * R * H * 4 + T * 4;
@@ -961,7 +972,13 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         std::fprintf(stderr, "[ncx] PLAN: context %.2f + trunk %.2f + state %.2f + scratch %.2f + experts %.2f (%s%s) = %.2f GiB of budget %.2f GiB\n", p.ctx_gib, p.trunk,
                      p.state, p.scratch, p.experts, p.full ? "full" : "pool ", p.full ? "" : std::to_string(p.nslots).c_str(), p.total, p.budget);
     }
-    CK(cudaStreamCreate(&st));
+    if (std::getenv("NCX_ST_PRIO") && std::atoi(std::getenv("NCX_ST_PRIO")) != 0) {
+        int lo = 0, hi = 0;
+        hipDeviceGetStreamPriorityRange(&lo, &hi);
+        CK(hipStreamCreateWithPriority(&st, cudaStreamNonBlocking, hi));
+    } else {
+        CK(cudaStreamCreate(&st));
+    }
     CK(cudaStreamCreateWithFlags(&st2, cudaStreamNonBlocking));
     CK(cudaStreamCreateWithFlags(&st3, cudaStreamNonBlocking));
     CK(cudaEventCreateWithFlags(&ev_da, cudaEventDisableTiming));
@@ -1051,6 +1068,21 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                     d.vc = (bf16*)kv_arena.add((size_t)ATT_HD * 2);
                     d.ikc = (bf16*)kv_arena.add((size_t)IDX_HD * 2);
                     if (!d.kc || !d.vc || !d.ikc) { std::fprintf(stderr, "elastic KV: address reservation failed\n"); return false; }
+                } else if (g_kv_resident > 0 && g_kv_resident < max_ctx) {
+                    kv_res_cap = g_kv_resident;
+                    d.kc_res = kv_alloc((size_t)kv_res_cap * ATT_HD, ATT_HD, &bytes_state);
+                    d.vc_res = kv_alloc((size_t)kv_res_cap * ATT_HD, ATT_HD, &bytes_state);
+                    d.ikc_res = kv_alloc((size_t)kv_res_cap * IDX_HD, IDX_HD, &bytes_state);
+                    CK(cudaHostAlloc(&d.kc_host, (size_t)max_ctx * ATT_HD * sizeof(bf16), cudaHostAllocMapped));
+                    CK(cudaHostAlloc(&d.vc_host, (size_t)max_ctx * ATT_HD * sizeof(bf16), cudaHostAllocMapped));
+                    CK(cudaHostAlloc(&d.ikc_host, (size_t)max_ctx * IDX_HD * sizeof(bf16), cudaHostAllocMapped));
+                    CK(cudaHostGetDevicePointer(&d.kc_hdev, d.kc_host, 0));
+                    CK(cudaHostGetDevicePointer(&d.vc_hdev, d.vc_host, 0));
+                    CK(cudaHostGetDevicePointer(&d.ikc_hdev, d.ikc_host, 0));
+                    d.kc = d.kc_res;
+                    d.vc = d.vc_res;
+                    d.ikc = d.ikc_res;
+                    d.kv_spilled = false;
                 } else {
                 d.kc = kv_alloc((size_t)max_ctx * ATT_HD, ATT_HD, &bytes_state);
                 d.vc = kv_alloc((size_t)max_ctx * ATT_HD, ATT_HD, &bytes_state);
@@ -1160,6 +1192,14 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
             std::fprintf(stderr, "[ncx] stale runtime error after load: %s\n", cudaGetErrorString(stale));
     }
 #endif
+        if (kv_res_cap > 0) {
+            int n_dsa_l = 0;
+            for (const auto& l : L) if (l.mixer == 2) ++n_dsa_l;
+            const double host_gib = (double)n_dsa_l * (double)max_ctx * (ATT_HD + ATT_HD + IDX_HD) * 2.0 / 1073741824.0;
+            const double vram_gib = (double)n_dsa_l * (double)kv_res_cap * (ATT_HD + ATT_HD + IDX_HD) * 2.0 / 1073741824.0;
+        std::fprintf(stderr, "[ncx] KV cache: resident %d / %d tokens (%.2f GiB VRAM, %.2f GiB pinned-mapped host overflow, %d DSA layers)\n",
+                         kv_res_cap, max_ctx, vram_gib, host_gib, n_dsa_l);
+        }
     std::fprintf(stderr,
                  "[ncx] READY: trunk %.2f GiB + experts %.2f GiB (%s) + state %.2f GiB; GPU used %.2f GiB of %.2f GiB (plan %.2f GiB, delta %.0f MiB); load %.1fs\n",
                  bytes_trunk / 1073741824.0, bytes_experts / 1073741824.0, tier.full ? "full" : "pool", bytes_state / 1073741824.0,
@@ -1338,7 +1378,13 @@ void Engine::setup_experts() {
     tier.miss_heat.assign(total_experts, 0);
     tier.heat.assign(total_experts, 0.f);
     for (size_t i = 0; i < total_experts; ++i) tier.heat[i] = std::max(0.25f, pack.experts[i].p_hit * 2560.0f);  // expected uses per 256 rows: 10 routed of 512 per row, p_hit normalised to 1 per layer
-    CK(cudaStreamCreateWithFlags(&stc, cudaStreamNonBlocking));
+    if (std::getenv("NCX_ST_PRIO") && std::atoi(std::getenv("NCX_ST_PRIO")) != 0) {
+        int lo = 0, hi = 0;
+        hipDeviceGetStreamPriorityRange(&lo, &hi);
+        CK(hipStreamCreateWithPriority(&stc, cudaStreamNonBlocking, lo));
+    } else {
+        CK(cudaStreamCreateWithFlags(&stc, cudaStreamNonBlocking));
+    }
     CK(cudaEventCreateWithFlags(&ev_copy, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&ev_ids, cudaEventDisableTiming));
     for (int i = 0; i < 2; ++i) { CK(cudaEventCreateWithFlags(&ev_cp[i], cudaEventDisableTiming)); CK(cudaEventCreateWithFlags(&ev_comp[i], cudaEventDisableTiming)); }
@@ -1520,7 +1566,10 @@ void Engine::setup_experts() {
 
 // sp-pp-pool: borrow the row scratch of a big prefill chunk from the coldest hot expert slots (see the members of Engine). Returns the chunk the caller should use.
 int Engine::pp_begin(int n_tokens, int tmax) {
-    if (pp_on) return pp_T;
+    if (pp_on) {
+        if (pp_T < std::min(pp_max, n_tokens)) pp_end();
+        else return pp_T;
+    }
     if (!std::getenv("NCX_PP_CHUNK") && (double)arch.vram_bytes < 10.5 * 1073741824.0) return tmax;  // sp-pp: the chunk-shrink logic was never run on an 8 GiB card (3070 etc.): cards under ~12 GB nominal keep the old prefill
     if (tmax <= 8 || !pp_cls_ok("NCX_PP_CHUNK") || tier.full || pp_max <= tmax || n_tokens <= tmax || peer || !taps_dir.empty() || sub_cb || tier.nhot < 8) return tmax;
     static const double frac = std::getenv("NCX_PP_FRAC") ? std::atof(std::getenv("NCX_PP_FRAC")) : 0.8;  // at most this share of the hot region is borrowed
@@ -1805,6 +1854,9 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     };
 #if !defined(STRATA_USE_HIP)
     if (pf_pipe) { pf_issue(); pf_issue(); }
+#else
+    static const bool pf_early = std::getenv("NCX_PF_EARLY") != nullptr;  // A/B: issue the first copy groups before the resident compute on HIP too
+    if (pf_pipe && pf_early) { pf_issue(); pf_issue(); }
 #endif
     // resident experts first: no copies
     if (!resident.empty()) {
@@ -1814,7 +1866,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         else run_group(resident);
     }
 #if defined(STRATA_USE_HIP)
-    if (pf_pipe) { pf_issue(); pf_issue(); }  // sp-hip: AMD launches the resident group first, then queues the first two copy groups (the E12 order, copies before the resident launch, cost the 7900 XT 21% of its 4K prefill)
+    if (pf_pipe && !pf_early) { pf_issue(); pf_issue(); }  // sp-hip: AMD launches the resident group first, then queues the first two copy groups (the E12 order, copies before the resident launch, cost the 7900 XT 21% of its 4K prefill)
 #endif
     // CPU experts: start them now so they run while the GPU works on the resident group and the promoted misses
     std::vector<ncx::NcxCpuExpertJob>& cjobs = pp.cjobs;
@@ -1988,6 +2040,15 @@ void Engine::reset() {
             CK(cudaMemsetAsync(l.gdp.ssm, 0, (size_t)GDP_HEADS * GDP_V * GDP_QK * 4, st));
         }
     }
+    if (kv_res_cap > 0) {
+        for (auto& l : L) {
+            if (l.mixer != 2) continue;
+            l.dsa.kv_spilled = false;
+            l.dsa.kc = l.dsa.kc_res;
+            l.dsa.vc = l.dsa.vc_res;
+            l.dsa.ikc = l.dsa.ikc_res;
+        }
+    }
     CK(cudaStreamSynchronize(st));
     kv_trim();
     if (kv_elastic) {  // the context is empty again: give the KV memory back
@@ -2057,6 +2118,18 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
     nc_bf16_linear(cb, d_normed, d.wk, d_dsa_k, T, ATT_HD, H, st);
     nc_bf16_linear(cb, d_normed, d.wv, d_dsa_v, T, ATT_HD, H, st);
     nc_bf16_linear(cb, d_normed, d.idx_wk, d_idx_k, T, IDX_HD, H, st);
+    if (kv_res_cap > 0 && !d.kv_spilled && p0 + T > kv_res_cap) {
+        if (p0 > 0 && p0 <= kv_res_cap) {
+            CK(cudaMemcpyAsync(d.kc_host, d.kc_res, (size_t)p0 * ATT_HD * sizeof(bf16), cudaMemcpyDeviceToHost, st));
+            CK(cudaMemcpyAsync(d.vc_host, d.vc_res, (size_t)p0 * ATT_HD * sizeof(bf16), cudaMemcpyDeviceToHost, st));
+            CK(cudaMemcpyAsync(d.ikc_host, d.ikc_res, (size_t)p0 * IDX_HD * sizeof(bf16), cudaMemcpyDeviceToHost, st));
+            CK(cudaStreamSynchronize(st));
+        }
+        d.kv_spilled = true;
+        d.kc = d.kc_hdev;
+        d.vc = d.vc_hdev;
+        d.ikc = d.ikc_hdev;
+    }
     nc_kv_cache_append(d_dsa_k, d_dsa_v, d.kc, d.vc, p0, T, ATT_HD, st, NcKvType::BF16);
     nc_layernorm_bf16(d_idx_k, d.kn_w, d.kn_b, d_idx_kn, T, IDX_HD, DSA_EPS, st);
     nc_idx_k_cache_append(d_idx_kn, d.ikc, p0, T, IDX_HD, st);
@@ -2645,6 +2718,7 @@ int main(int argc, char** argv) {
         else if (a == "--gpu-total-gib") plan_total = std::atof(nx().c_str());
         else if (a == "--ram-gib") ram_gib_arg = std::atof(nx().c_str());
         else if (a == "--vram-reserve-mib") g_vram_reserve_mib = std::atof(nx().c_str());
+        else if (a == "--kv-resident") g_kv_resident = std::atoi(nx().c_str());
         else if (a == "--predict") predict_arg = nx();
         else if (a == "--spec") spec_arg = std::atoi(nx().c_str());
         else if (a == "--no-mtp") no_mtp_arg = true;
@@ -2656,6 +2730,10 @@ int main(int argc, char** argv) {
         else if (a == "--peer-share0") peer_share0_arg = std::atof(nx().c_str());
         else if (a == "--vram-gib1") vram_cap1 = std::atof(nx().c_str());
     }
+    if (g_kv_resident <= 0) {
+        if (const char* kv_env = std::getenv("NCX_KV_RESIDENT")) g_kv_resident = std::atoi(kv_env);
+    }
+    if (g_kv_resident > 0 && g_kv_resident < DSA_TOPK) g_kv_resident = DSA_TOPK;
     if (peer_dev_arg == -2) {  // --peer-auto: the next visible CUDA device (the primary is the first one CUDA lists = the fastest)
         int nd = 0;
         cudaGetDeviceCount(&nd);

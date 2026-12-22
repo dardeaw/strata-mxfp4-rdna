@@ -99,6 +99,138 @@ __global__ void __launch_bounds__(256) k_gemm_q8_w(const int8_t* __restrict__ q,
 #endif
 }
 
+// ---- gfx1201 INT8 WMMA trunk GEMM (NCX_TRUNK_I8=1) ----
+// Uses native __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12 (2x throughput vs f16 WMMA),
+// single-buffered 128-token tile (each weight read ONCE and reused across all 8 token tiles!).
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+typedef int32_t ncx_i8_v2i __attribute__((ext_vector_type(2)));
+typedef int32_t ncx_i8_v8i __attribute__((ext_vector_type(8)));
+#endif
+
+__global__ void __launch_bounds__(128) k_xprep_i8(const __nv_bfloat16* __restrict__ x, int K, int fwht,
+                                                    int8_t* __restrict__ xq, float* __restrict__ xsc) {
+    __shared__ float s[128];
+    __shared__ float wr[4];
+    const int m = blockIdx.y, cb = blockIdx.x * 128, tid = threadIdx.x;
+    float v = __bfloat162float(x[(size_t)m * K + cb + tid]);
+    if (fwht) {
+        s[tid] = v;
+        __syncthreads();
+        fwht128_smem(s, tid);
+        v = s[tid];
+    }
+    float am = fabsf(v);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, off));
+    if ((tid & 31) == 0) wr[tid >> 5] = am;
+    __syncthreads();
+    if (tid == 0) {
+        const float mx = fmaxf(fmaxf(wr[0], wr[1]), fmaxf(wr[2], wr[3]));
+        wr[0] = (mx > 0.f) ? (mx * (1.0f / 127.0f)) : 0.f;
+        xsc[(size_t)m * (K >> 7) + blockIdx.x] = wr[0];
+    }
+    __syncthreads();
+    const float sc = wr[0];
+    const float inv = (sc > 0.f) ? (1.0f / sc) : 0.f;
+    int qv = __float2int_rn(v * inv);
+    if (qv > 127) qv = 127;
+    if (qv < -127) qv = -127;
+    xq[(size_t)m * K + cb + tid] = (int8_t)qv;
+}
+
+template <typename OutT>
+__global__ void __launch_bounds__(256) k_gemm_q8_i8(const int8_t* __restrict__ q, const float* __restrict__ sc,
+                                                     const int8_t* __restrict__ xq, const float* __restrict__ xsc,
+                                                     int M, int N, int K, OutT* __restrict__ y) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+    constexpr int XST8 = NCX_GEMM_KT + 16;  // 272 bytes, 16-byte aligned
+    __shared__ __align__(16) int8_t xs_i8[128 * XST8];   // 34,816 B
+    __shared__ float xs_sc[2][128];                       // 1,024 B (2 x 128-K blocks per kt=256)
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, n = lane & 15, hh = lane >> 4;
+    const int m0 = blockIdx.y * 128;
+    const int r0 = blockIdx.x * 128 + warp * 16;
+    const bool live = r0 < N;
+    const int row = r0 + n;
+    const int8_t* qr = q + (size_t)(live ? row : 0) * K;
+    const float* sr = sc + (size_t)(live ? row : 0) * (K >> 6);
+    const int nkb = K >> 7;
+    ncx_f8 acc[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) acc[j] = ncx_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    #pragma unroll 1
+    for (int kt = 0; kt < K; kt += NCX_GEMM_KT) {
+        const int kb0 = kt >> 7;
+        #pragma unroll
+        for (int i = threadIdx.x; i < 128 * (NCX_GEMM_KT / 16); i += 256) {
+            const int mm = i >> 4, c16 = i & 15;
+            uint4 v = make_uint4(0u, 0u, 0u, 0u);
+            if (m0 + mm < M) v = *reinterpret_cast<const uint4*>(xq + (size_t)(m0 + mm) * K + kt + c16 * 16);
+            *reinterpret_cast<uint4*>(&xs_i8[mm * XST8 + c16 * 16]) = v;
+        }
+        if (threadIdx.x < 128) {
+            const int mm = threadIdx.x;
+            const bool vm = (m0 + mm < M);
+            xs_sc[0][mm] = vm ? xsc[(size_t)(m0 + mm) * nkb + kb0] : 0.f;
+            xs_sc[1][mm] = vm ? xsc[(size_t)(m0 + mm) * nkb + kb0 + 1] : 0.f;
+        }
+        __syncthreads();
+        if (live) {
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                const int k0 = kt + g * 64;
+                const float ws = sr[k0 >> 6];
+                const int sh = g >> 1;
+                const uint4 q0 = *reinterpret_cast<const uint4*>(qr + k0 + 16 * hh);
+                const uint4 q1 = *reinterpret_cast<const uint4*>(qr + k0 + 32 + 16 * hh);
+                ncx_i8_v2i b0, b1, b2, b3;
+                b0[0] = (int32_t)q0.x; b0[1] = (int32_t)q0.y;
+                b1[0] = (int32_t)q0.z; b1[1] = (int32_t)q0.w;
+                b2[0] = (int32_t)q1.x; b2[1] = (int32_t)q1.y;
+                b3[0] = (int32_t)q1.z; b3[1] = (int32_t)q1.w;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int8_t* xp0 = &xs_i8[(16 * j + n) * XST8 + g * 64 + 16 * hh];
+                    const int8_t* xp1 = xp0 + 32;
+                    const uint4 x0 = *reinterpret_cast<const uint4*>(xp0);
+                    const uint4 x1 = *reinterpret_cast<const uint4*>(xp1);
+                    ncx_i8_v2i a0, a1, a2, a3;
+                    a0[0] = (int32_t)x0.x; a0[1] = (int32_t)x0.y;
+                    a1[0] = (int32_t)x0.z; a1[1] = (int32_t)x0.w;
+                    a2[0] = (int32_t)x1.x; a2[1] = (int32_t)x1.y;
+                    a3[0] = (int32_t)x1.z; a3[1] = (int32_t)x1.w;
+                    ncx_i8_v8i ia = {0, 0, 0, 0, 0, 0, 0, 0};
+                    ia = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, true, b0, ia, false);
+                    ia = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1, true, b1, ia, false);
+                    ia = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a2, true, b2, ia, false);
+                    ia = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a3, true, b3, ia, false);
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const float s_tot = ws * xs_sc[sh][16 * j + 8 * hh + i];
+                        acc[j][i] = fmaf((float)ia[i], s_tot, acc[j][i]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (!live) return;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int m = m0 + 16 * j + 8 * hh + i;
+            if (m < M) y[(size_t)m * N + r0 + n] = cvt_out<OutT>(acc[j][i]);
+        }
+    }
+#endif
+}
+
+static int8_t* g_xq_i8 = nullptr;
+static size_t g_xq_i8_cap = 0;
+static float* g_xsc_i8 = nullptr;
+static size_t g_xsc_i8_cap = 0;
+
 static _Float16* g_xh_h = nullptr;
 static size_t g_xh_h_cap = 0;
 static int g_gemm_wmma_on = 0;  // set from the arch table / NCX_WMMA_GEMM
@@ -106,6 +238,26 @@ static int g_gemm_wmma_on = 0;  // set from the arch table / NCX_WMMA_GEMM
 template <typename OutT>
 static bool gemm_q8_w_launch(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, OutT* y, cudaStream_t st) {
     if (!g_gemm_wmma_on || M <= 8 || (K % NCX_GEMM_KT) != 0 || (N % 16) != 0) return false;
+    static const bool use_i8_trunk = (std::getenv("NCX_TRUNK_I8") != nullptr && std::atoi(std::getenv("NCX_TRUNK_I8")) != 0);
+    if (use_i8_trunk) {
+        const size_t need_q = (size_t)M * K * sizeof(int8_t);
+        const size_t need_s = (size_t)M * (K >> 7) * sizeof(float);
+        if (need_q > g_xq_i8_cap) {
+            if (g_xq_i8) cudaFree(g_xq_i8);
+            g_xq_i8 = nullptr; g_xq_i8_cap = 0;
+            if (cudaMalloc(&g_xq_i8, need_q) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+            g_xq_i8_cap = need_q;
+        }
+        if (need_s > g_xsc_i8_cap) {
+            if (g_xsc_i8) cudaFree(g_xsc_i8);
+            g_xsc_i8 = nullptr; g_xsc_i8_cap = 0;
+            if (cudaMalloc(&g_xsc_i8, need_s) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+            g_xsc_i8_cap = need_s;
+        }
+        k_xprep_i8<<<dim3(K / 128, M), 128, 0, st>>>(x, K, fwht ? 1 : 0, g_xq_i8, g_xsc_i8);
+        k_gemm_q8_i8<OutT><<<dim3((N + 127) / 128, (M + 127) / 128), 256, 0, st>>>(q, sc, g_xq_i8, g_xsc_i8, M, N, K, y);
+        return true;
+    }
     const size_t need = (size_t)M * K * sizeof(_Float16);
     if (need > g_xh_h_cap) {
         if (g_xh_h) cudaFree(g_xh_h);
