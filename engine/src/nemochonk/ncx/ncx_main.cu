@@ -1918,7 +1918,8 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
                 tier.heat[(size_t)g] += 1.f;
                 const int gv = tier.slot_g[(size_t)s];
                 const int ss = tier.nhot + (int)pp.tmp_scratch.size();
-                if (gv >= 0 && tier.heat[(size_t)g] <= tier.heat[(size_t)gv] && ss < tier.nslots) {
+                static const float heat_margin = std::getenv("NCX_HEAT_MARGIN") ? (float)std::atof(std::getenv("NCX_HEAT_MARGIN")) : 0.f;
+                if (gv >= 0 && tier.heat[(size_t)g] <= tier.heat[(size_t)gv] + heat_margin && ss < tier.nslots) {
                     // colder than the LRU victim: computed from a scratch slot, the pool keeps its experts
                     fetch_expert(g, ss, stc);
                     tier.res[(size_t)g] = ss;
