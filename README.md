@@ -176,7 +176,7 @@ Lossless `ncx` prefill/decode optimization milestone on Nobara Linux (RX 9070 16
 - **Compact WY recurrence (`NCX_WY_B16=1`, `NCX_FORCE_WY=1`)**: `GdpWyB16` (3.07× smaller than `GdpWyBlock`), fused BF16 WMMA `k_gdp_wy_b16_gfwu`, warp-local `d_gdp_wy_invert_warp<1|2|4|8>`, and `hh_outer` indexing fix in `k_gdp_wy_b16_prepare` (`GGUF T=77` `out_cos 0.103 → 0.9999896`).
 - **2D-parallel `conv1d` prefill**: `k_gdp_conv1d_silu_qkv_2d` + race-free state update (`g_conv`: `0.024 → 0.011 ms/tok`, **2.18×**).
 - **KV resident + `pp_begin` chunk upgrade (`NCX_KV_RESIDENT=32768`)**: keeps 8 DSA layers resident in VRAM with pinned-mapped host overflow; fixed `pp_begin` to re-borrow a larger chunk when a bigger prompt arrives after a shorter prefill-only request.
-- **Dual-stream PCIe overlap & stream priority (`NCX_PP_DEFER=1`, `NCX_PP_STAGE=192`, `NCX_ST_PRIO=1`, `NCX_TRUNK_I8=1`)**: `hipStreamCreateWithPriority` sets compute stream `st` to highest priority and copy stream `stc` to lowest priority, cutting VRAM/L2 contention during both prefill and decode (`g_rec`: `0.050 → 0.039 ms/tok`).
+- **Dual-stream PCIe overlap (`NCX_PP_DEFER=1`, `NCX_PP_STAGE=192`, `NCX_TRUNK_I8=1`)**: Do **NOT** enable `NCX_ST_PRIO=1` on ROCm 7.2.4 / `gfx1201` — `hipStreamCreateWithPriority` causes a cross-stream race resulting in interleaved/garbled thinking output (even at 55 tokens).
 - **Experimental W4A4 gate (`NCX_EXPERT_IU4=0` default OFF)**: `v_wmma_i32_16x16x32_iu4` path is kept gated off because `DC_E8P` + W4A4 activation quantization collapsed tool calling (`agent 0/8`, `long2k` repetition) while `NOCOPY` compute stayed flat (`0.333` vs `0.331 ms/tok`).
 
 ### Champion Production Config (`perf.conf`)
@@ -190,7 +190,6 @@ Environment="NCX_WY_B16=1"
 Environment="NCX_KV_RESIDENT=32768"
 Environment="NCX_PP_DEFER=1"
 Environment="NCX_PP_STAGE=192"
-Environment="NCX_ST_PRIO=1"
 Environment="NCX_TRUNK_I8=1"
 ```
 
