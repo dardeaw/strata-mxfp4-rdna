@@ -1699,16 +1699,24 @@ void Engine::fetch_expert(int g, int slot, cudaStream_t cs) {
 int Engine::pick_victim(const std::vector<char>& protect, bool hot_region, uint32_t need) {
     const int lo = hot_region ? 0 : tier.nhot;
     const int hi = hot_region ? tier.nhot : tier.nslots;
-    // slots are exact-size: take the LRU slot of the same size class first, else the LRU of any slot that is large enough
+    static const bool use_lfu = std::getenv("NCX_VICTIM_LFU") != nullptr && std::atoi(std::getenv("NCX_VICTIM_LFU")) != 0;
+    // slots are exact-size: take the best slot of the same size class first, else any slot that is large enough.
+    // When NCX_VICTIM_LFU=1 in hot_region: prefer lowest decayed heat first, tie-break by LRU timestamp.
     int best = -1, best_any = -1;
     uint64_t bl = ~0ull, bl_any = ~0ull;
+    float bh = 1e30f, bh_any = 1e30f;
     for (int s = lo; s < hi; ++s) {
         if (protect[(size_t)s]) continue;
         const uint32_t cap = tier.slot_cap[(size_t)s];
         if (cap < need) continue;
         const uint64_t lu = tier.last[(size_t)s];
-        if (cap == need) { if (lu < bl) { bl = lu; best = s; } }
-        else if (lu < bl_any) { bl_any = lu; best_any = s; }
+        const int g = tier.slot_g[(size_t)s];
+        const float ht = (use_lfu && hot_region && g >= 0) ? tier.heat[(size_t)g] : 0.f;
+        if (cap == need) {
+            if ((use_lfu && hot_region) ? (ht < bh || (ht == bh && lu < bl)) : (lu < bl)) { bh = ht; bl = lu; best = s; }
+        } else {
+            if ((use_lfu && hot_region) ? (ht < bh_any || (ht == bh_any && lu < bl_any)) : (lu < bl_any)) { bh_any = ht; bl_any = lu; best_any = s; }
+        }
     }
     return best >= 0 ? best : best_any;
 }
