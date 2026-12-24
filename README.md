@@ -22,39 +22,48 @@ Branch of `strata-mxfp4-rdna` (`qwen4-35b-a3b`) rebased onto upstream **Strata `
 
 ## Results — RX 9070 16 GB (`gfx1201`, Nobara Linux)
 
-Measured with `bench_protocol.py` (prefill ladder + decode scenarios, cold KV) on the production server (`--kv q4_0`, `--kv-resident 32768`, `--max-context 262144`, `--spec 7 --draft dflash2`, `STRATA_HC_Q8=1`, `STRATA_PF_FUSED=1`, `STRATA_PF_FUSED_MXFP4=1`, `STRATA_EXPDEC=1`, `STRATA_ADAPT_OVERLAP_RESIDENT=1`, `--adapt-async 1`, `STRATA_ADMIT_FAIR=1`, `STRATA_BATCH_DF2=0`, `STRATA_BATCH_KV_GROW=0`, `--vram-reserve-mib 1536`, VRAM at 1380 MHz), engine v0.7.7, 2026-12-12.
+Measured with `bench_protocol.py` (prefill ladder + decode scenarios, cold KV) on the production server (`--kv q4_0`, `--kv-resident 32768`, `--max-context 262144`, `--spec 4 --mtp`, `STRATA_HC_Q8=1`, `STRATA_PF_FUSED=1`, `STRATA_PF_FUSED_MXFP4=1`, `STRATA_EXPDEC=1`, `STRATA_ADAPT_OVERLAP_RESIDENT=1`, `--adapt-async 1`, `STRATA_ADMIT_FAIR=1`, `STRATA_ROUTE_WIN=1`, `STRATA_VERIFY_DEVICE_HITS=1`, `--pcie-frac 0`, `STRATA_SELECT_ALT_MIN_TOKENS=1`, `STRATA_PA_FAST=1`, `STRATA_BATCH_MTP=1`, `STRATA_BATCH_KV_GROW=0`, `--vram-reserve-mib 1536`, VRAM at 1380 MHz), 2026-12-25, one run.
 
 KV streaming keeps 32,768 cells per QSA layer resident in VRAM and the
 full K/V in 1.41 GiB of pinned host RAM, so every length up to the
-262144 context runs; the expert cache holds 4,267 slots (6.64 GiB).
+262144 context runs; the expert cache holds 4,085 slots (6.36 GiB).
 
 Prefill (cold KV, `timings.prompt_per_second`):
 
 | Length | Tokens | Speed | Wall |
 |---:|---:|---:|---:|
-| 2K | 2,046 | **3,075.8 tok/s** | 0.7 s |
-| 4K | 4,036 | **4,616.8 tok/s** | 0.9 s |
-| 8K | 8,179 | **4,915.3 tok/s** | 1.7 s |
-| 16K | 16,170 | **5,253.2 tok/s** | 3.1 s |
-| 32K | 32,284 | **5,171.0 tok/s** | 6.3 s |
-| 64K | 64,664 | **5,276.8 tok/s** | 12.3 s |
-| 128K | 129,254 | **5,065.1 tok/s** | 25.6 s |
-| 250K | 246,011 | **4,484.1 tok/s** | 55.0 s |
+| 2K | 2,046 | **3,026.6 tok/s** | 0.7 s |
+| 4K | 4,038 | **4,540.1 tok/s** | 0.9 s |
+| 8K | 8,187 | **4,909.7 tok/s** | 1.7 s |
+| 16K | 16,186 | **5,399.1 tok/s** | 3.0 s |
+| 32K | 32,312 | **5,449.8 tok/s** | 6.0 s |
+| 64K | 64,719 | **5,377.0 tok/s** | 12.1 s |
+| 128K | 129,370 | **5,115.6 tok/s** | 25.4 s |
+| 250K | 246,219 | **4,615.5 tok/s** | 53.5 s |
 
-Decode (`timings.predicted_per_second`, DFlash2 acceptance in parentheses):
+Decode (`timings.predicted_per_second`, MTP drafts, acceptance in the last column):
 
 | Scenario | Speed | Accept |
 |---|---:|---:|
-| `prose` | **91.0 tok/s** | 59.5% |
-| `fib` | **121.2 tok/s** | 57.4% |
-| `json` | **128.1 tok/s** | 69.5% |
-| `code` | **145.6 tok/s** | 77.2% |
-| `repeat` | **98.2 tok/s** | 54.9% |
+| `prose` | **97.6 tok/s** | 43.3% |
+| `fib` | **150.1 tok/s** | 73.4% |
+| `json` | **138.4 tok/s** | 75.8% |
+| `code` | **179.9 tok/s** | 83.0% |
+| `repeat` | **251.2 tok/s** | 95.3% |
 
 Agent tool-call suite (8 tasks, `bench_protocol.py`): 8/8 passed,
-78.7-123.9 tok/s.
+157.4-203.8 tok/s.
 
-Concurrent decode (coding prompts, 384 tok/stream, aggregate tokens/s): c1 123.4, c2 124.0, c4 164.3, c8 166.5 — the ceiling is ~165 tok/s at 4+ streams; beyond `--batch 4` it is queueing, not parallelism.
+Concurrent decode (`--batch 4`, coding prompts, temp 0, 384 tokens per stream, mean of 3 runs). One request and the batch slots all draft with the MTP layer; each slot verifies one proposal per window:
+
+| Streams | Aggregate |
+|---:|---:|
+| 1 | **159.9 tok/s** |
+| 2 | **172.6 tok/s** |
+| 3 | **190.4 tok/s** |
+| 4 | **196.5 tok/s** |
+
+Beyond `--batch 4` requests queue.
 
 ### Qwen3.8-Flash-Next-MXFP4 (`v0.6.0`) — RX 9070 (16 GB, gfx1201)
 
@@ -127,6 +136,17 @@ Decode (`timings.predicted_per_second`; speculative decoding runs only at temper
 
 Agent tool-call suite (8 tasks, `bench_protocol.py`): 8/8 passed,
 69.0-102.2 tok/s. (The nc engine with the UD-Q4_K_XL GGUF measured 395-417 tok/s prefill / 58-114 tok/s decode with MTP in `v0.7.9`; it remains available as the alternative engine.)
+
+Concurrent requests (`--ctx 32768`, coding prompts, temp 0, 384 tokens per stream, mean of 3 runs). The ncx engine serves one request at a time, so further requests wait in a queue and the aggregate stays flat:
+
+| Requests | Aggregate |
+|---:|---:|
+| 1 | **74.7 tok/s** |
+| 2 | **73.0 tok/s** |
+| 3 | **74.1 tok/s** |
+| 4 | **74.6 tok/s** |
+
+Future work: mixed batching with fair admission in the ncx engine.
 
 ## Quick Build & Run
 
