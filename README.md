@@ -1,5 +1,7 @@
 # Strata MXFP4 RDNA — Qwen4-35B-A3B (`v0.5.0`)
 
+**Which model do I download?** NemoChonk (Mistral 5 Nano): [`NemoChonk-Nano-95B-A7B-Ultra.strata`](#nemochonk-nano-95b-a7b-mistral-5-nano-which-model-to-download) (MXFP4).
+
 Branch of `strata-mxfp4-rdna` (`qwen4-35b-a3b`) rebased onto upstream **Strata `0.1.75.1`** (`STRATA_GEOMETRY=q4_lite`) with **Qwen4-35B-A3B-MXFP4_MOE** (`N=2048, HC=4, D=8192, LR=256, K=8, NE=256, n_ff=512, HV=32`, 16:2 GQA) + **DFlash2** (`RadixArk/Qwen4-35B-A3B-Dflash2`) optimizations for **AMD RDNA4 (`gfx1201`)** and **RDNA3 (`gfx11`)**.
 
 ## Key Changes (`v0.5.0` / engine `0.1.75.1` `q4_lite`)
@@ -104,6 +106,23 @@ Measured with [`tools/bench_protocol.py`](tools/bench_protocol.py) on AMD Radeon
 | `c=2` | 5.87 s | 256 | **43.6 tok/s** | 32.6 tok/s |
 | `c=3` | 7.77 s | 384 | **49.4 tok/s** | 24.2 tok/s |
 | `c=4` | 9.11 s | 512 | **56.2 tok/s** | 20.1 tok/s |
+
+## NemoChonk-Nano-95B-A7B (Mistral 5 Nano): which model to download
+
+Download the **Ultra** pack, **`NemoChonk-Nano-95B-A7B-Ultra.strata`**, from [strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata](https://huggingface.co/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata). It is an MXFP4 quantization: the experts are 4-bit MXFP4, the other weights 8-bit and BF16. All NemoChonk `.strata` results in this README use it.
+
+| File | Size | Needed |
+|---|---:|---|
+| [`NemoChonk-Nano-95B-A7B-Ultra.strata`](https://huggingface.co/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata/resolve/main/NemoChonk-Nano-95B-A7B-Ultra.strata) | 50.70 GB | yes, the model |
+| [`NemoChonk-Nano-95B-A7B-DMTP5.strata`](https://huggingface.co/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata/resolve/main/NemoChonk-Nano-95B-A7B-DMTP5.strata) | 1.08 GB | for speculative decoding (MTP), used in the results below |
+| [`NemoChonk-Nano-95B-A7B-Vision.strata`](https://huggingface.co/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata/resolve/main/NemoChonk-Nano-95B-A7B-Vision.strata) | 1.74 GB | only for image input |
+| [`tokenizer/`](https://huggingface.co/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata/tree/main/tokenizer) | 56 MB | yes |
+
+```sh
+hf download strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata \
+  --include "*-Ultra.strata" "*-DMTP5.strata" "*-Vision.strata" "tokenizer/*" \
+  --local-dir models/nemochonk
+```
 
 ## Results — NemoChonk-Nano-95B-A7B (RX 9070 16 GB)
 
