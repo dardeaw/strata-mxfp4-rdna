@@ -96,35 +96,37 @@ Measured with [`tools/bench_protocol.py`](tools/bench_protocol.py) on AMD Radeon
 | `c=3` | 7.77 s | 384 | **49.4 tok/s** | 24.2 tok/s |
 | `c=4` | 9.11 s | 512 | **56.2 tok/s** | 20.1 tok/s |
 
-## Results — NemoChonk-Nano-95B-A7B (`v0.7.11`, RX 9070 16 GB)
+## Results — NemoChonk-Nano-95B-A7B (RX 9070 16 GB)
 
 Mistral 5 NemoChonk support (upstream `strata-nemochonk` engine, PR #10138) merged into this fork on `feat/mistral5-nemochonk-nano` (PR #1), including the fork's ncx engine work, mixed-batch serve slots and KV quantization (`bf16|q8_0|q4_0`). Three silent-launch bugs found during bring-up are fixed since `v0.7.9`: the gfx12 WMMA indexer scorer was never dispatched on HIP (`__GFX12__` is a device-pass-only macro in a host function) and had two indexing bugs; the fused GDP WY gram kernel exceeded the gfx1201 LDS limit (and computed the transposed gram); the HIP grouped-expert kernels exceeded LDS and only computed the first 16 pairs per work item. `v0.7.10` restores 56-pair weight reuse on HIP within the LDS budget — B fragments decoded once per k-tile and reused across four register-held pair-tiles, activations read from global memory — and turns GDP WY off on RDNA4 (re-measured at 3.06 ms/token vs ~0.05 for the recurrence once the kernels actually launch). `nc_unit_test` is fully green (62 checks).
 
-Measured with `bench_protocol.py` (prefill ladder + decode scenarios, cold KV) on the production server (ncx engine, Compact `.strata` pack, `--ctx 131072 --vram-reserve-mib 1024`, chars/token 5.073), engine v0.7.11, 2026-12-21. The ladder ran right after a 32K warmup request, so the expert pool was warm for generic English text (a cold-pool run of the same ladder measures 952-1006 tok/s; direct `ncx bench` reaches ~1900 tok/s at 32K).
+Measured with `bench_protocol.py` (prefill ladder + decode scenarios, cold KV) on the production server (ncx engine, `Ultra` `.strata` pack + `DMTP5`, `--ctx 262144 --vram-reserve-mib 1024 --spec 1`, `perf.conf` below, chars/token 5.073), 2026-12-24, one run, no game session on the GPU.
 
 Prefill (cold KV, `timings.prompt_per_second`):
 
 | Length | Tokens | Speed | Wall |
 |---:|---:|---:|---:|
-| 2K | 2,048 | **1,399.9 tok/s** | 1.6 s |
-| 4K | 4,056 | **1,887.2 tok/s** | 2.3 s |
-| 8K | 8,212 | **1,704.0 tok/s** | 4.8 s |
-| 16K | 16,278 | **1,809.9 tok/s** | 9.2 s |
-| 32K | 32,537 | **1,789.1 tok/s** | 18.4 s |
-| 64K | 65,193 | **1,772.4 tok/s** | 37.0 s |
+| 2K | 2,048 | **1,420.9 tok/s** | 1.5 s |
+| 4K | 4,059 | **2,304.9 tok/s** | 1.8 s |
+| 8K | 8,212 | **3,619.5 tok/s** | 2.4 s |
+| 16K | 16,279 | **3,996.3 tok/s** | 4.1 s |
+| 32K | 32,535 | **4,025.8 tok/s** | 8.1 s |
+| 64K | 65,194 | **4,024.3 tok/s** | 16.8 s |
+| 128K | 130,389 | **3,697.0 tok/s** | 35.4 s |
+| 250K | 248,062 | **3,220.1 tok/s** | 77.5 s |
 
-Decode (`timings.predicted_per_second`; no draft model loaded in this configuration):
+Decode (`timings.predicted_per_second`; speculative decoding runs only at temperature 0):
 
-| Scenario | Speed |
-|---|---:|
-| `prose` | **49.2 tok/s** |
-| `fib` | **48.4 tok/s** |
-| `json` | **52.0 tok/s** |
-| `code` | **52.6 tok/s** |
-| `repeat` | **53.0 tok/s** |
+| Scenario | Mode | Speed |
+|---|---|---:|
+| `prose` | AR, temp 0.4 | **62.1 tok/s** |
+| `fib` | AR, temp 0.4 | **60.6 tok/s** |
+| `json` | speculative, temp 0 | **65.7 tok/s** |
+| `code` | speculative, temp 0 | **80.9 tok/s** |
+| `repeat` | speculative, temp 0 | **179.5 tok/s** |
 
 Agent tool-call suite (8 tasks, `bench_protocol.py`): 8/8 passed,
-53.4-61.4 tok/s. (The nc engine with the UD-Q4_K_XL GGUF measured 395-417 tok/s prefill / 58-114 tok/s decode with MTP in `v0.7.9`; it remains available as the alternative engine.)
+69.0-102.2 tok/s. (The nc engine with the UD-Q4_K_XL GGUF measured 395-417 tok/s prefill / 58-114 tok/s decode with MTP in `v0.7.9`; it remains available as the alternative engine.)
 
 ## Quick Build & Run
 
@@ -168,7 +170,7 @@ non-thinking models loop.
 
 ## NemoChonk-Nano-95B-A7B — RX 9070 16 GB (`gfx1201`, `v0.7.13`)
 
-Lossless `ncx` prefill/decode optimization milestone on Nobara Linux (RX 9070 16 GB, ROCm 7.2.4 / AMD clang 22.0.0git, `NemoChonk-Nano-95B-A7B-Compact.strata` + `DMTP5` + `Vision` on CPU).
+Lossless `ncx` prefill/decode optimization milestone on Nobara Linux (RX 9070 16 GB, ROCm 7.2.4 / AMD clang 22.0.0git, `DMTP5` + `Vision` on CPU). The results below are for `NemoChonk-Nano-95B-A7B-Ultra.strata`; the `Compact` pack has not been re-measured with this build.
 
 ### Key Optimizations (`v0.7.13`)
 - **Lossless INT8 WMMA grouped experts (`NCX_GRP_I8=3`)**: `v_wmma_i32_16x16x16_iu8` across `DC_MX` / `DC_E8P` / `DC_S3`, 128-K pure `i32` accumulation for `DC_E8P`/`DC_S3`, 2 KiB `s_e8p[256]` resident in LDS with single scale load per 128-K step, and MLP load split (`0` register spills, `167 VGPR`).
@@ -178,6 +180,13 @@ Lossless `ncx` prefill/decode optimization milestone on Nobara Linux (RX 9070 16
 - **KV resident + `pp_begin` chunk upgrade (`NCX_KV_RESIDENT=32768`)**: keeps 8 DSA layers resident in VRAM with pinned-mapped host overflow; fixed `pp_begin` to re-borrow a larger chunk when a bigger prompt arrives after a shorter prefill-only request.
 - **Dual-stream PCIe overlap (`NCX_PP_DEFER=1`, `NCX_PP_STAGE=192`, `NCX_TRUNK_I8=1`)**: Do **NOT** enable `NCX_ST_PRIO=1` on ROCm 7.2.4 / `gfx1201` — `hipStreamCreateWithPriority` causes a cross-stream race resulting in interleaved/garbled thinking output (even at 55 tokens).
 - **Experimental W4A4 gate (`NCX_EXPERT_IU4=0` default OFF)**: `v_wmma_i32_16x16x32_iu4` path is kept gated off because `DC_E8P` + W4A4 activation quantization collapsed tool calling (`agent 0/8`, `long2k` repetition) while `NOCOPY` compute stayed flat (`0.333` vs `0.331 ms/tok`).
+
+### Long-prompt and throughput update
+- **Super-chunk prefill**: up to 8 chunks of 4096 tokens go through each layer together, so an expert is uploaded once per 32K tokens.
+- **K/V growth (`NCX_KV_GROW`, on by default)**: a context longer than `NCX_KV_RESIDENT` moves its K/V into VRAM lent by the coldest hot expert slots, in steps of 32768 cells, instead of reading it from host memory. The slots return when a new short context starts.
+- **128 x 128 index scoring**: a quarter of the memory traffic of the 32 x 32 block, with bit-identical output (20000-token comparison).
+- **Copy stream on its own hardware queue**: HIP maps streams to four queues in creation order; the copy stream used to share the compute queue.
+- **CPU experts during speculation (`NCX_CPU_EXPERTS=16`, `NCX_SPEC_CPU=1`)**, with `--spec 1` in the server config.
 
 ### Champion Production Config (`perf.conf`)
 ```ini
@@ -191,33 +200,44 @@ Environment="NCX_KV_RESIDENT=32768"
 Environment="NCX_PP_DEFER=1"
 Environment="NCX_PP_STAGE=192"
 Environment="NCX_TRUNK_I8=1"
+Environment="NCX_MX_SPEC=1"
+Environment="NCX_GEMM_V=7"
+Environment="NCX_POOL_HEAT=1"
+Environment="NCX_HEAT_MARGIN=1"
+Environment="NCX_VICTIM_LFU=1"
+Environment="NCX_CPU_EXPERTS=16"
+Environment="NCX_SPEC_CPU=1"
 ```
 
 ### Results — RX 9070 16 GB (`gfx1201`)
 
-#### Direct `ncx bench` (`--ids 4096,32768`)
-| Metric | Handover Baseline | `v0.7.13` Champion | Speedup |
-|---|---:|---:|---:|
-| `pp4096` | — | **`2177.8 tok/s`** (`1.88s`) | — |
-| `pp32768` | `1894.3 tok/s` | **`2793.1 tok/s`** (`11.73s`) | **`+47.5%`** |
-| `NCX_PP_NOCOPY=1` ceiling (`pp32768`) | — | `2989.6 tok/s` (`10.96s`) | — |
+#### Direct `ncx bench`, long contexts (`Ultra`, K/V in host memory → K/V growth)
+| Context | Prefill before | Prefill after | Decode at that depth before | after |
+|---|---:|---:|---:|---:|
+| `98304` | `2468.0 tok/s` | **`3801.4 tok/s`** | `40.5 tok/s` | **`59.4 tok/s`** |
+| `250000` | `1426.1 tok/s` | **`3216.8 tok/s`** | `27.5 tok/s` | **`39.2 tok/s`** |
 
-#### Live `bench_protocol.py` (`nemochonk-serve`, `ratio=5.069`, fresh run)
+#### Live `bench_protocol.py` (`nemochonk-serve`, `Ultra`, `ratio=5.073`, one run, no game session on the GPU)
 | Prefill | `prompt_n` | `prefill_tps` | `prefill_ms` |
 |---|---:|---:|---:|
-| `pp2048` | `2046` | **`1603.2 tok/s`** | `1276.2 ms` |
-| `pp4096` | `4055` | **`2145.3 tok/s`** | `1890.1 ms` |
-| `pp8192` | `8203` | **`2186.0 tok/s`** | `3752.5 ms` |
-| `pp16384` | `16263` | **`2367.9 tok/s`** | `6868.2 ms` |
-| `pp32768` | `32510` | **`2344.6 tok/s`** | `13866.1 ms` |
+| `pp2048` | `2048` | **`1420.9 tok/s`** | `1441.4 ms` |
+| `pp4096` | `4059` | **`2304.9 tok/s`** | `1761.0 ms` |
+| `pp8192` | `8212` | **`3619.5 tok/s`** | `2268.8 ms` |
+| `pp16384` | `16279` | **`3996.3 tok/s`** | `4073.5 ms` |
+| `pp32768` | `32535` | **`4025.8 tok/s`** | `8081.6 ms` |
+| `pp65536` | `65194` | **`4024.3 tok/s`** | `16200.0 ms` |
+| `pp131072` | `130389` | **`3697.0 tok/s`** | `35269.3 ms` |
+| `pp250000` | `248062` | **`3220.1 tok/s`** | `77034.6 ms` |
 
-| Decode Scenario | `temp` | `predicted_n` | `decode_tps` |
-|---|---:|---:|---:|
-| `prose` | `0.4` | `256` | **`58.7 tok/s`** |
-| `fib` | `0.4` | `256` | **`67.2 tok/s`** |
-| `json` | `0.0` | `43` | **`49.9 tok/s`** |
-| `code` | `0.0` | `128` | **`58.5 tok/s`** |
-| `repeat` | `0.0` | `256` | **`129.3 tok/s`** |
+Speculative decoding (history lookup + `DMTP5`) runs only at temperature 0; the other rows are plain autoregressive decoding.
 
-- **Agent suite**: **`8/8 ok=True`**
-- **Live smoke**: `factual='Paris'`, `long2k='Dog'`, `tool=read_file` (`finish: tool_calls`), `vision` `64×64` `'Red'` / `'Blue'`
+| Decode Scenario | `temp` | Mode | `predicted_n` | `decode_tps` |
+|---|---:|---|---:|---:|
+| `prose` | `0.4` | AR | `256` | **`62.1 tok/s`** |
+| `fib` | `0.4` | AR | `256` | **`60.6 tok/s`** |
+| `json` | `0.0` | speculative | `43` | **`65.7 tok/s`** |
+| `code` | `0.0` | speculative | `128` | **`80.9 tok/s`** |
+| `repeat` | `0.0` | speculative | `256` | **`179.5 tok/s`** |
+
+- **Agent suite**: **`8/8 ok=True`** (`69.0–102.2 tok/s`)
+- **Live smoke** (`v0.7.13`, `Compact`, not repeated for this update): `factual='Paris'`, `long2k='Dog'`, `tool=read_file` (`finish: tool_calls`), `vision` `64×64` `'Red'` / `'Blue'`

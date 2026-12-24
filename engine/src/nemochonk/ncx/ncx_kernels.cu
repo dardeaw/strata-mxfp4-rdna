@@ -397,10 +397,14 @@ __global__ void k_expert_combine(const float* __restrict__ y, const float* __res
 
 void (*g_probe)(const char*) = nullptr;
 int g_expert_i8 = 0;
+int g_h_pairs = 0;  // pairs the h scratch holds while a super chunk has it borrowed (0 = one per routed pair of the call)
+bool g_xbig = false;
+int g_xitems = 0;
 int g_trunk_dp = 0;
 int g_expert_mode = 0;  // kbench only: 1 = w1 kernel only, 2 = w2 kernel only
 static int g_cur_T = 0;  // sp-moe: token rows of the forward call that launches the experts (set by the callers); the grouped TF32 path is a function of this ONLY, never of the pair count of a launch
 #define NCX_GROUPED_MIN_T 32
+static bool g_tok_dirty = true;  // the per-token int8 activations of the current latent have not been computed yet
 static int g_grouped_on = 0;  // set from the arch table (set_grouped_prefill)
 static int g_bw_on = 0;       // sp-pp-bw: sm_120 block-scaled MXFP4 experts in the grouped prefill path (set_bw_experts; needs the sm_120a image)
 static int g_bw_x2 = 1;       // sp-pp-bw: 1 = activations as two fp8 planes (value + residual), 2x the MMAs, ~5 more bits (default; NCX_BW_X2=0 = one plane, per-pair relL2 0.034 instead of 0.0009)
@@ -448,6 +452,7 @@ void set_bw_experts(bool on) {
 void set_expert_rows(int t) { g_cur_T = t; }
 void set_expert_shapes(int w1r, int w2p, int int8) { g_w1r = w1r; g_w2p = w2p; g_expert_int8 = int8; }
 void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaStream_t st) {
+    g_tok_dirty = true;
     sc.z = z;  // the latent transform now happens inside the w1 kernel (no separate launch)
 }
 // run the pairs in d_pairs[0..np) (or all T*K10 pairs when d_pairs == nullptr); tab is indexed by expert id
@@ -458,6 +463,7 @@ void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pair
     if (x_skip == 1) return;
     if (launch_expert_pairs_grouped_h(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, st)) return;
     if (launch_expert_pairs_grouped(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, st)) return;
+    if (g_h_pairs > 0 && g_cur_T * K10 > g_h_pairs) { std::fprintf(stderr, "[ncx] super chunk: the grouped expert launch failed\n"); std::_Exit(5); }  // the per-pair kernels index h by pair id: a small chunk (T < NCX_GROUPED_MIN_T) fits, a super chunk does not
     if (g_probe) g_probe("x_prep");
     if (g_expert_i8 && sc.aq && sc.as) {
         sm86q::launch_pairs_q(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, st, g_expert_mode, g_expert_i8);

@@ -1097,11 +1097,11 @@ __global__ void __launch_bounds__(128) k_expert_act8_i8(const ExpDesc* __restric
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
     __shared__ float s[128];
     __shared__ float wr[4];
-    const int p = pl ? pl[blockIdx.y] : blockIdx.y;
+    const int ir = blockIdx.y, p = pl[ir];  // pl = the grouped order; h / a8 / asc are indexed by the position in it
     const int tid = threadIdx.x;
     const bool fw = (tab[ids[p]].flags & 2) != 0;
     const int cb = blockIdx.x * 128;
-    float v = act_relu2(h[(size_t)p * 4096 + cb + tid], clamp_scale);
+    float v = act_relu2(h[(size_t)ir * 4096 + cb + tid], clamp_scale);
     if (fw) {
         s[tid] = v;
         __syncthreads();
@@ -1116,7 +1116,7 @@ __global__ void __launch_bounds__(128) k_expert_act8_i8(const ExpDesc* __restric
     if (tid == 0) {
         const float mx = fmaxf(fmaxf(wr[0], wr[1]), fmaxf(wr[2], wr[3]));
         wr[0] = (mx > 0.f) ? (mx * (1.0f / 127.0f)) : 0.f;
-        asc[(size_t)p * 32 + blockIdx.x] = wr[0];
+        asc[(size_t)ir * 32 + blockIdx.x] = wr[0];
     }
     __syncthreads();
     const float sc = wr[0];
@@ -1124,7 +1124,7 @@ __global__ void __launch_bounds__(128) k_expert_act8_i8(const ExpDesc* __restric
     int q = __float2int_rn(v * inv);
     if (q > 127) q = 127;
     if (q < -127) q = -127;
-    a8[(size_t)p * 4096 + cb + tid] = (int8_t)q;
+    a8[(size_t)ir * 4096 + cb + tid] = (int8_t)q;
 #endif
 }
 
@@ -1290,7 +1290,7 @@ __global__ void __launch_bounds__(512, 1) k_expert_w1_i8(const ExpDesc* __restri
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int m = pt * 16 + 8 * hh + i;
-            if (m < cnt) h[(size_t)order[s0 + m] * ROWS + r0 + n] = acc[pt][i];
+            if (m < cnt) h[(size_t)(s0 + m) * ROWS + r0 + n] = acc[pt][i];
         }
     }
 #endif
@@ -1320,9 +1320,9 @@ __global__ void __launch_bounds__(512, 1) k_expert_w2_i8(const ExpDesc* __restri
     const int row = r0 + n;
     const int arow = threadIdx.x >> 3, sc16 = (threadIdx.x & 7) * 16;
     const bool valid = (arow < cnt);
-    const int ord = valid ? order[s0 + arow] : 0;
+    const int ord = valid ? (s0 + arow) : 0;  // the activation rows are compact: row i belongs to order[i]
     const int8_t* ap = abuf8 + (size_t)ord * COLS + sc16;
-    const int s_ord = (threadIdx.x < cnt) ? order[s0 + threadIdx.x] : 0;
+    const int s_ord = (threadIdx.x < cnt) ? (s0 + threadIdx.x) : 0;
     ncx_f8 acc[4];
     #pragma unroll
     for (int pt = 0; pt < 4; ++pt) acc[pt] = ncx_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
@@ -2671,7 +2671,7 @@ __global__ void __launch_bounds__(512, 1) k_expert_w1_mx_i8(const ExpDesc* __res
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int m = pt * 16 + 8 * hh + i;
-            if (m < cnt) h[(size_t)order[s0 + m] * ROWS + r0 + n] = acc[pt][i];
+            if (m < cnt) h[(size_t)(s0 + m) * ROWS + r0 + n] = acc[pt][i];
         }
     }
 #endif
@@ -2699,9 +2699,9 @@ __global__ void __launch_bounds__(512, 1) k_expert_w2_mx_i8(const ExpDesc* __res
     const int row = r0 + n;
     const int arow = threadIdx.x >> 3, sc16 = (threadIdx.x & 7) * 16;
     const bool valid = (arow < cnt);
-    const int ord = valid ? order[s0 + arow] : 0;
+    const int ord = valid ? (s0 + arow) : 0;  // the activation rows are compact: row i belongs to order[i]
     const int8_t* ap = abuf8 + (size_t)ord * COLS + sc16;
-    const int s_ord = (threadIdx.x < cnt) ? order[s0 + threadIdx.x] : 0;
+    const int s_ord = (threadIdx.x < cnt) ? (s0 + threadIdx.x) : 0;
 
     ncx_f8 acc[4];
     #pragma unroll
