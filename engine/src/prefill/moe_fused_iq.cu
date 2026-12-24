@@ -3187,8 +3187,9 @@ bool gu_covered(int t) {
         ;
 }
 bool d_covered(int t) {
-    return t == T_Q2_0 || t == T_IQ4_NL || (t == T_MXFP4 && (dev_info().w12 || (f16::requested() && mxfp4_fused_on())))
+    return t == T_Q2_0 || t == T_IQ4_NL
 #if defined(__HIPCC__)
+           || (t == T_MXFP4 && (dev_info().w12 || (f16::requested() && mxfp4_fused_on())))
            || ((t == T_Q5_1 || t == T_Q8_0 || ((t == T_Q5_K || t == T_Q6_K) && D_ROWS_K % 256 == 0)) && kq_on())
 #endif
         ;

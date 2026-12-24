@@ -469,7 +469,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                         max_in = (std::max)(max_in, (int) r2.ne0);
                         total += b2;
                         allocated += alloc_bytes(b2);
-                        pending.push_back(Pending{&r2, tensor.type, b2, std::move(d2), DevicePtr()});
+                        pending.push_back(Pending{&r2, (int) tensor.type, b2, std::move(d2), DevicePtr()});
                         boff += b2;
                     }
                     continue;
