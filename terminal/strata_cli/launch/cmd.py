@@ -165,8 +165,8 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                    help="Ling-3.2-Air only (Qwen4-35B-A3B: same as --effort high | off): whether it thinks before it answers. off (the default for Ling) answers at once; on shows its thinking as reasoning_content first. "
                         "A request can still ask the other way (enable_thinking or reasoning_effort)")
     g.add_argument("--effort", type=_effort, metavar="off|low|high|xhigh",
-                   help="Qwen4-35B-A3B only: how hard it thinks before it answers. high is the default; low and xhigh think less and more, all show the thinking as reasoning_content; off answers at once. "
-                        "--thinking on means high, --thinking off means off. A request can still ask for another level (reasoning_effort)")
+                   help="Qwen4-35B-A3B only: how hard it thinks before it answers. high is the default; low and xhigh think less and more, all show the thinking as reasoning_content; off runs at low (this model always thinks). "
+                        "--thinking on means high, --thinking off means off (low). A request can still ask for another level (reasoning_effort)")
     g.add_argument("--loop", type=_choice("a Loop setting", S.LOOP_MODES), metavar="on|off",
                    help="Qwen4-35B-A3B only, Strata's own builds: Loop (2 steps). " + qwen4_family.LOOP_WORDS.replace("%", "%%"))
     g.add_argument("--ple", type=_choice("a PLE table", S.PLE_MODES), metavar="q4|q8",

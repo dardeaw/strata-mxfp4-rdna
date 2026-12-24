@@ -509,7 +509,8 @@ try:
     ADMIT_MAX_WAITING = max(0, int(os.environ.get("STRATA_ADMIT_MAX_WAITING") or 0))
 except ValueError:
     ADMIT_MAX_WAITING = 0
-print(f"[strata] ADMIT_FAIR={ADMIT_FAIR} ADMIT_MAX_WAITING={ADMIT_MAX_WAITING} (STRATA_ADMIT_FAIR env)", flush=True)
+if ADMIT_FAIR or ADMIT_MAX_WAITING:   # stderr: stdout is the JSON lines of `runtime start` and other importers
+    print(f"[strata] ADMIT_FAIR={ADMIT_FAIR} ADMIT_MAX_WAITING={ADMIT_MAX_WAITING} (STRATA_ADMIT_FAIR env)", file=sys.stderr, flush=True)
 
 VISION_READY_S = _timeout_env("STRATA_VISION_READY_S", 300.0)
 VISION_ENCODE_S = _timeout_env("STRATA_VISION_ENCODE_S", 300.0)
@@ -10763,6 +10764,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             svc.config_effort = clean_shared_defaults({"reasoning_effort": cfg["reasoning_effort"]}, hy4=hy4_kind.is_hy4(cfg), qwen4=qwen4_kind.is_qwen4(cfg), ling32=ling32_kind.is_ling32(cfg), nemochonk=nemochonk_kind.is_nemochonk(cfg)).get("reasoning_effort")
         except ValueError as e:
             raise SystemExit(f"[strata] config {e}")
+    if svc.family == "qwen4" and svc.config_effort in ("none", "off"):    # this model always thinks (serve/qwen4_dialect.py): say the level that runs
+        svc.config_effort, level_source = qwen4_dialect.MIN_EFFORT, "thinking cannot be turned off for Qwen4"
     line = thinking_level_line(svc.config_effort, svc.inkling, level_source)
     if line:
         print(line, flush=True)
