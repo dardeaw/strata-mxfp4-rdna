@@ -156,16 +156,16 @@ Decode (`timings.predicted_per_second`; speculative decoding runs only at temper
 Agent tool-call suite (8 tasks, `bench_protocol.py`): 8/8 passed,
 69.0-102.2 tok/s. (The nc engine with the UD-Q4_K_XL GGUF measured 395-417 tok/s prefill / 58-114 tok/s decode with MTP in `v0.7.9`; it remains available as the alternative engine.)
 
-Concurrent requests (`--ctx 32768`, coding prompts, temp 0, 384 tokens per stream, mean of 3 runs). The ncx engine serves one request at a time, so further requests wait in a queue and the aggregate stays flat:
+Concurrent requests (`--parallel 4`, `--ctx 262144`, coding prompts, temp 0, 384 tokens per stream, mean of 3 runs, wall clock including prefill):
 
-| Requests | Aggregate |
-|---:|---:|
-| 1 | **74.7 tok/s** |
-| 2 | **73.0 tok/s** |
-| 3 | **74.1 tok/s** |
-| 4 | **74.6 tok/s** |
+| Requests | Aggregate | Slowest stream (decode) |
+|---:|---:|---:|
+| 1 | **73.9 tok/s** | 73.2 tok/s |
+| 2 | **97.0 tok/s** | 51.2 tok/s |
+| 3 | **111.5 tok/s** | 39.1 tok/s |
+| 4 | **119.9 tok/s** | 30.4 tok/s |
 
-Future work: mixed batching with fair admission in the ncx engine.
+With `--parallel N` the ncx engine decodes all running requests in one mixed batch and shares prefill time fairly: the least-served prompt goes next in chunks of 4096 tokens, and running streams get decode time between chunks. While a 60K prompt was read beside two decoding streams, a short request that arrived later got its first token after 2.1 s, the streams paused for at most 1.7 s, and the long prompt took 26.0 s to its first token (16.4 s with only one short request beside it, measured with 8192-token chunks). A request running alone uses the single-stream path with full prefill chunks and MTP; in a mixed batch nothing is drafted. A request that arrives while a long prompt is being read alone can wait for that chunk (up to 32K tokens, about 8 s).
 
 ## Quick Build & Run
 

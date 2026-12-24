@@ -1150,7 +1150,11 @@ class StrataEngine:
         # --batch: concurrent requests in the engine's batch slots (see generate_batched).  The engine says how many
         # it runs (INFO batch_slots=N: it may have fewer than asked, or none, when they do not fit)
         asked = next((int(args[args.index(k) + 1]) for k in ("--batch", "--slots", "--parallel") if k in args), 0)
-        self.batch = int(self.info.get("batch_slots") or 0)
+        # mux=N (NemoChonk, ncx_mux.inc): the engine queues, schedules and batches up to N requests itself; every request
+        # line has an id (GEN ... rid=N, STOP N) and so has every line of the answer (@N ...), see generate_mux
+        self.mux = int(self.info.get("mux") or 0) if self.nemochonk_engine else 0
+        self.mux_q: dict[int, queue.Queue] = {}
+        self.batch = self.mux or int(self.info.get("batch_slots") or 0)
         if asked and self.batch != asked:
             print(f"[strata] parallel requests: {asked} asked, the engine runs {self.batch or 'one at a time'} "
                   "(its log says why)", flush=True)
@@ -1217,6 +1221,7 @@ class StrataEngine:
     def _pump(self):
         proc, lines = self.proc, self.lines             # this process's: a restart replaces both (#344)
         slot_q = self.slot_q
+        mux_q = getattr(self, "mux_q", {})
         slot_busy = self.slot_busy                      # this process's (a restart makes new ones)
         log = getattr(self, "log", None)                # retain this process's log across a restart
         line = None
@@ -1243,6 +1248,12 @@ class StrataEngine:
             if line.startswith("INFO expert_slots="):
                 if self.proc is proc:
                     self._update_info(line)
+                continue
+            if line.startswith("@"):                    # a request's own line (mux); its consumer may have left already
+                rid, _, rest = line[1:].partition(" ")
+                q = mux_q.get(int(rid)) if rid.isdigit() else None
+                if q is not None:
+                    q.put(rest)
                 continue
             if line.startswith("BSTAT"):
                 sample = parse_batch_window_sample(line)
@@ -1276,7 +1287,7 @@ class StrataEngine:
             if line and line.startswith("ERR"):         # #997 #890: why it exited, though no request may read it
                 self.last_err = line[4:].strip()        # (a failed batch window: every request reads its slot)
         lines.put(None)
-        for q in slot_q:
+        for q in [*slot_q, *list(mux_q.values())]:
             q.put(None)
 
     def death_note(self) -> str:
@@ -3022,7 +3033,39 @@ class StrataEngine:
                          "tok_s": round(r["generated"] / max(1e-6, now - ft), 1) if ft else None})
         return view
 
-    def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
+    def generate_mux(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
+        """One of several requests on an engine that schedules them itself (INFO mux=N): generate() on the request's own
+        queue of lines.  More than N at once are fine, the engine holds them in order of arrival."""
+        q: queue.Queue = queue.Queue()
+        with self.wlock:
+            self.mux_rid = rid = self.__dict__.get("mux_rid", 0) + 1
+            mux_q, live = self.mux_q, self.slot_live
+            mux_q[rid] = q
+            b = next((k for k, r in enumerate(live) if r is None), None)
+            row = {"state": "reading", "prompt_tokens": len(ids), "generated": 0, "started": time.time()}
+            if b is not None:
+                live[b] = row
+        inner = self.generate(ids, max_new, sampling, cancel, embeddings, prefill_only, _mux=(rid, q))
+        started = getattr(cancel, "_strata_queue_started", None)
+        try:
+            for t in inner:
+                if started is not None:                 # the engine has said something about it: no longer only queued
+                    started()
+                    started = None
+                if t is not None:
+                    row.setdefault("first_token", time.time())
+                    row["state"] = "decoding"
+                    row["generated"] += 1
+                yield t
+        finally:
+            try:
+                inner.close()                           # (its STOP and the drain to DONE)
+            finally:
+                mux_q.pop(rid, None)
+                if b is not None:
+                    live[b] = None
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False, _mux=None):
         """Yields token ids, and None as a heartbeat every 10 s while the engine is quiet (reading a long prompt):
         the HTTP layer turns it into an SSE comment, which keeps clients' watchdogs calm and notices a client that
         has gone.  A consumer that stops early (or `cancel`) makes the engine STOP, so it does not run to max_new."""
@@ -3030,13 +3073,18 @@ class StrataEngine:
             raise EngineDied("the engine is unavailable; this request was not sent")
         bias_api.validate_request(sampling or {}, self, None)
         refuse_for_split(self, sampling or {})
-        if getattr(self, "batch", 0):
+        if getattr(self, "mux", 0) and _mux is None:
+            yield from self.generate_mux(ids, max_new, sampling, cancel, embeddings, prefill_only)
+            return
+        if getattr(self, "batch", 0) and _mux is None:
             yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings)
             return
         self.progress, self.progress_ms, self.reused = None, 0, 0
         self.prefill_tok_s_mean = None
         self.stat = {}                   # Ling-3.2-Air: this request's STAT line (before its DONE)
         lines_q, stop_line = self.lines, "STOP\n"
+        if _mux is not None:
+            lines_q, stop_line = _mux[1], f"STOP {_mux[0]}\n"
         proc0 = self.proc                # the engine this request runs on (#5573: its STOP goes to it, never to a successor)
         # logprobs: the engine writes "LP <logprob> [id:logprob ...]" right after each "T <id>" (the same
         # flush), read here before the token is yielded, so whoever takes the token finds its line in
@@ -3067,10 +3115,13 @@ class StrataEngine:
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
             head = "GEN 0 prefill=1"
+        if _mux is not None:
+            head += f" rid={_mux[0]}"
         line = f"{head} {','.join(str(int(t)) for t in ids)}\n"   # (a bad id stays the request's own ValueError)
         try:
-            self.proc.stdin.write(line)
-            self.proc.stdin.flush()
+            with self.wlock if _mux is not None else contextlib.nullcontext():
+                self.proc.stdin.write(line)
+                self.proc.stdin.flush()
         except (OSError, ValueError, AttributeError, EngineDied):   # the pipe is gone: the engine died (not the client)
             if getattr(self, "closing", False):         # #6055: or close() closed it (a write then raises ValueError)
                 raise EngineClosing("this instance is draining; retry against the next instance") from None
@@ -3181,8 +3232,9 @@ class StrataEngine:
                     proc = None
                 if self.can_stop and proc is not None:
                     try:
-                        proc.stdin.write(stop_line)
-                        proc.stdin.flush()
+                        with self.wlock if _mux is not None else contextlib.nullcontext():
+                            proc.stdin.write(stop_line)
+                            proc.stdin.flush()
                     except (OSError, ValueError):
                         pass
                 # #481: never an untimed wait here - it holds the request FIFO, and an engine that lost step never
