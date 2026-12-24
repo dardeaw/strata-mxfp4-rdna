@@ -60,6 +60,7 @@ def owner():
     e = SimpleNamespace(waiting=1, wait_lens=[], arrivals=[], ctl_epoch=0, starting=False, live=True)
     e.alive = lambda: e.live
     e._admit_next = lambda: StrataEngine._admit_next(e)
+    e._due_waiting = lambda mine: StrataEngine._due_waiting(e, mine)
     e.slot_cv = Condition(e)
     e.ctl = Control(e)
     return e

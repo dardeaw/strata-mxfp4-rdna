@@ -209,12 +209,12 @@ class Serve(unittest.TestCase):
 
     def test_the_gen_line_keys(self):
         h = self.run_harness(scripts=("</think>ok<|im_end|>", "</think>ok<|im_end|>"))
-        ask(h, "hello", reasoning_effort="off")                       # non-thinking: the model card's 0.7 / 0.8 / 20 and presence 1.5
+        ask(h, "hello", reasoning_effort="off")                       # non-thinking: 0.7 / 0.95 / 40 and presence 1.5 (the fork's defaults, ee76473c5)
         keys, _ = h.gens()[-1]
         words = {k.split("=")[0]: k.split("=")[1] for k in keys}
         self.assertEqual(words.get("temperature"), "0.7")
         self.assertEqual(words.get("top_p"), "0.95")
-        self.assertEqual(words.get("top_k"), "20")
+        self.assertEqual(words.get("top_k"), "40")
         self.assertEqual(words.get("penalty_present"), "1.5")           # the presence penalty passes
         self.assertEqual(words.get("penalty_last_n"), "64")
         ask(h, "hello", min_p=0.05, top_k=500, seed=7, reasoning_effort="high")

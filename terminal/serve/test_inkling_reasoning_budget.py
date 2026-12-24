@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from serve import inkling_dialect  # noqa: E402
+from serve.frontend import _converted_parser_cls   # the fork wraps every parser class (sc2tw)
 from serve.frontend import ChatTemplate, InklingOutputParser  # noqa: E402
 from serve.server import ByteTokenizer, Service  # noqa: E402
 
@@ -81,7 +82,7 @@ class BudgetCase(unittest.TestCase):
         self.engine = ThinkingEngine(self.tok, self.THOUGHT if thought is None else thought)
         self.svc = Service(self.engine, self.tok, ChatTemplate(TEMPLATE))
         self.assertTrue(self.svc.inkling)
-        self.assertIs(self.svc.parser_cls, InklingOutputParser)
+        self.assertIs(self.svc.parser_cls, _converted_parser_cls(InklingOutputParser))
 
     def run_request(self, thinking=True, max_new=4000, **sampling):
         ids = self.tok.encode("<|message_user|><|content_text|>2+2?<|end_message|><|message_model|><|content_thinking|><|end_message|>",

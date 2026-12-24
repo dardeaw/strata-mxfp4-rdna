@@ -16,6 +16,7 @@ if str(TERMINAL / "tools") not in sys.path:
     sys.path.insert(0, str(TERMINAL / "tools"))
 
 from serve import ling32_dialect as D, ling32_kind as K, toolformat
+from serve.frontend import _converted_parser_cls   # the fork wraps every parser class (sc2tw)
 from serve.frontend import ChatTemplate, Ling32OutputParser, OutputParser, parser_for_template
 
 TEMPLATE = TERMINAL / "tests" / "data" / "ling32" / "chat_template.jinja"
@@ -117,8 +118,8 @@ class ParserTest(unittest.TestCase):
     def test_parser_for_the_template(self):
         src = TEMPLATE.read_text(encoding="utf-8")
         self.assertEqual(toolformat.tool_format(src), "ling32")
-        self.assertIs(parser_for_template(src), Ling32OutputParser)
-        self.assertIs(parser_for_template(None), OutputParser)
+        self.assertIs(parser_for_template(src), _converted_parser_cls(Ling32OutputParser))
+        self.assertIs(parser_for_template(None), _converted_parser_cls(OutputParser))
 
 
 class TemplateTest(unittest.TestCase):

@@ -2006,16 +2006,17 @@ RCALL_MAX = 32768        # the most of a `<tool_call>` inside the reasoning that
 # --- SC->TW output post-processing (2026-12-17): convert Simplified to Traditional
 # Traditional on the way out, whatever the model emitted. Dictionary:
 # serve/sc2tw.json (zhconv zh2Hant merged with zh2TW overrides), maximal
-# forward matching. Streaming-safe via a per-kind holdback of (max key len - 1).
+# forward matching. Streaming-safe: only a tail that may still grow into a longer key is held back, so
+# text that is no Chinese (tool-call markup among it) goes through as it came.
 import json as _sc2tw_json
 
 _SC2TW_MAP = None
 _SC2TW_FIRST = {}
-_SC2TW_HOLDBACK = 0
+_SC2TW_PREFIXES = frozenset()     # every proper prefix of a key: a tail in it may still grow into a longer match
 
 
 def _sc2tw_load():
-    global _SC2TW_MAP, _SC2TW_FIRST, _SC2TW_HOLDBACK
+    global _SC2TW_MAP, _SC2TW_FIRST, _SC2TW_PREFIXES
     if _SC2TW_MAP is not None:
         return _SC2TW_MAP
     _SC2TW_MAP = {}
@@ -2030,38 +2031,31 @@ def _sc2tw_load():
         if len(k) > first.get(k[0], 0):
             first[k[0]] = len(k)
     _SC2TW_FIRST = first
-    _SC2TW_HOLDBACK = max(first.values(), default=1) - 1
+    _SC2TW_PREFIXES = frozenset(k[:n] for k in _SC2TW_MAP for n in range(1, len(k)))
     return _SC2TW_MAP
 
 
-def _sc2tw_convert(text, limit=None):
-    # Maximal forward matching over text[:limit]; returns (converted, consumed).
-    # A match may look past limit (into the holdback tail) but matches only
-    # start before limit, so consumed decisions are final once the full
-    # buffer is present when called from _SC2TWStream.feed.
-    if not text:
-        return "", 0
+def _sc2tw_convert(text, hold=False):
+    # Maximal forward matching; returns (converted, consumed).  hold: stop where the rest of the text is the start of a
+    # longer key, since the characters to come decide which key matches there.
     m = _sc2tw_load()
-    n = len(text) if limit is None else min(limit, len(text))
-    if not m:
-        return text[:n], n
+    if not m or not text:
+        return text, len(text)
     out = []
-    i = 0
+    i, n = 0, len(text)
+    longest = max(_SC2TW_FIRST.values())
     while i < n:
-        ml = _SC2TW_FIRST.get(text[i])
-        if ml:
-            hit = None
-            for ln in range(min(ml, len(text) - i), 0, -1):
-                sub = text[i:i + ln]
-                if sub in m:
-                    hit = (ln, m[sub])
-                    break
-            if hit:
-                out.append(hit[1])
-                i += hit[0]
-                continue
-        out.append(text[i])
-        i += 1
+        if hold and n - i < longest and text[i:] in _SC2TW_PREFIXES:
+            break
+        for ln in range(min(_SC2TW_FIRST.get(text[i], 0), n - i), 0, -1):
+            got = m.get(text[i:i + ln])
+            if got is not None:
+                out.append(got)
+                i += ln
+                break
+        else:
+            out.append(text[i])
+            i += 1
     return "".join(out), i
 
 
@@ -2075,11 +2069,7 @@ class _SC2TWStream:
         if not text:
             return ""
         self.buf += text
-        _sc2tw_load()
-        limit = len(self.buf) - _SC2TW_HOLDBACK
-        if limit <= 0:
-            return ""
-        out, consumed = _sc2tw_convert(self.buf, limit)
+        out, consumed = _sc2tw_convert(self.buf, hold=True)
         self.buf = self.buf[consumed:]
         return out
 
@@ -3586,9 +3576,10 @@ class _SC2TWConvertMixin:
 
     @property
     def clean(self):
-        bufs = self.__dict__.get("_sc2tw_bufmap")
-        held = bool(bufs and (bufs["reasoning"].buf or bufs["content"].buf))
-        return super().clean and not held
+        # The text the converter holds back is no half-read tag: it is kept across a cut and comes out with the next event.
+        # Counted as unclean it blocked every cut, since the last characters are always held back: the thinking budget
+        # never ended a thought and a forced tool call was never opened.
+        return super().clean
 
     def _convert_events(self, events, flush=False):
         if not _sc2tw_load():
