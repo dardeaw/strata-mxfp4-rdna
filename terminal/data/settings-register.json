@@ -38036,7 +38036,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "README.md:76"
+   ],
    "first_commit": "a50ae160ff",
    "first_date": "2026-12-25",
    "since": null,
@@ -38245,7 +38247,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "README.md:77"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.28",
@@ -54519,7 +54523,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/release-notes-0.2.7.md:20"
+    "docs/release-notes-0.2.7.md:20",
+    "README.md:77"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -54737,7 +54742,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "README.md:77"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.28",
@@ -71429,7 +71436,9 @@
     "docs/bench-results/2026-10-09-community-rtx-3060-0141/README.md:30",
     "docs/bench-results/2026-10-09-community-rtx-3060-0141/README.md:33",
     "docs/bench-results/2026-10-09-community-rtx-3060-0141/README.md:201",
-    "docs/bench-results/2026-10-09-community-rtx-5080-4060ti-0.1.41/README.md:98"
+    "docs/bench-results/2026-10-09-community-rtx-5080-4060ti-0.1.41/README.md:98",
+    "README.md:76",
+    "README.md:80"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",

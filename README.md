@@ -34,71 +34,82 @@ Prefill (cold KV, `timings.prompt_per_second`):
 
 | Length | Tokens | Speed | Wall |
 |---:|---:|---:|---:|
-| 2K | 2,046 | **3,026.6 tok/s** | 0.7 s |
-| 4K | 4,038 | **4,540.1 tok/s** | 0.9 s |
-| 8K | 8,187 | **4,909.7 tok/s** | 1.7 s |
-| 16K | 16,186 | **5,399.1 tok/s** | 3.0 s |
-| 32K | 32,312 | **5,449.8 tok/s** | 6.0 s |
-| 64K | 64,719 | **5,377.0 tok/s** | 12.1 s |
-| 128K | 129,370 | **5,115.6 tok/s** | 25.4 s |
-| 250K | 246,219 | **4,615.5 tok/s** | 53.5 s |
+| 2K | 2,050 | **3,084.1 tok/s** | 0.7 s |
+| 4K | 4,043 | **4,753.7 tok/s** | 0.9 s |
+| 8K | 8,195 | **5,116.8 tok/s** | 1.6 s |
+| 16K | 16,212 | **5,616.1 tok/s** | 2.9 s |
+| 32K | 32,365 | **5,663.2 tok/s** | 5.7 s |
+| 64K | 64,830 | **5,581.1 tok/s** | 11.7 s |
+| 128K | 129,591 | **5,299.2 tok/s** | 24.5 s |
+| 250K | 246,630 | **4,771.3 tok/s** | 51.8 s |
 
-Decode (`timings.predicted_per_second`, MTP drafts, acceptance in the last column):
+Decode (`timings.predicted_per_second`, MTP drafts, acceptance in the last column, median of 3 runs). Since `v0.8.0` the model always thinks, at `low` when a request turns thinking off, so these runs include thinking and are not comparable with older tables:
 
 | Scenario | Speed | Accept |
 |---|---:|---:|
-| `prose` | **97.6 tok/s** | 43.3% |
-| `fib` | **150.1 tok/s** | 73.4% |
-| `json` | **138.4 tok/s** | 75.8% |
-| `code` | **179.9 tok/s** | 83.0% |
-| `repeat` | **251.2 tok/s** | 95.3% |
+| `prose` | **127.6 tok/s** | 56.2% |
+| `fib` | **160.8 tok/s** | 79.7% |
+| `json` | **129.7 tok/s** | 64.8% |
+| `code` | **147.5 tok/s** | 72.7% |
+| `repeat` | **187.9 tok/s** | 83.3% |
 
 Agent tool-call suite (8 tasks, `bench_protocol.py`): 8/8 passed,
-157.4-203.8 tok/s.
+151.8-196.7 tok/s.
 
-Concurrent decode (`--batch 4`, coding prompts, temp 0, 384 tokens per stream, mean of 3 runs). One request and the batch slots all draft with the MTP layer; each slot verifies one proposal per window:
+Concurrent decode (`--batch 4`, coding prompts, temp 0, 384 tokens per stream, mean of 3 runs, wall clock including prefill). One request and the batch slots all draft with the MTP layer; each slot verifies one proposal per window:
 
 | Streams | Aggregate |
 |---:|---:|
-| 1 | **159.9 tok/s** |
-| 2 | **172.6 tok/s** |
-| 3 | **190.4 tok/s** |
-| 4 | **196.5 tok/s** |
+| 1 | **162.1 tok/s** |
+| 2 | **164.0 tok/s** |
+| 3 | **180.4 tok/s** |
+| 4 | **187.6 tok/s** |
 
 Beyond `--batch 4` requests queue.
 
-### Qwen3.8-Flash-Next-MXFP4 (`v0.6.0`) — RX 9070 (16 GB, gfx1201)
+### Qwen3.8-Flash-Next-MXFP4 (`v0.8.0`) — RX 9070 (16 GB, gfx1201)
 
-Measured with [`tools/bench_protocol.py`](tools/bench_protocol.py) on AMD Radeon RX 9070 (16 GB, `gfx1201`, Nobara Linux), `STRATA_GEOMETRY=flash_next`, running `Qwen3.8-Flash-Next-MXFP4-ngramQ8-NextN.gguf` + `--mtp` (`--kv q4_0`, `--spec 4 --spec-min-p 0.5`, `--adapt-every 8 --adapt-decay 0.85 --adapt-swaps 256 --adapt-async 1`, `--vram-reserve-mib 1536`):
+Measured with [`tools/bench_protocol.py`](tools/bench_protocol.py) on AMD Radeon RX 9070 (16 GB, `gfx1201`, Nobara Linux), Core Ultra 7 265K, 62 GB RAM, 2026-12-25, `STRATA_GEOMETRY=flash_next`, running `Qwen3.8-Flash-Next-MXFP4-ngramQ8-NextN.gguf` + `--mtp` (`--kv q4_0 --kv-resident 32768`, `--spec 4 --spec-min-p 0.5`, `--adapt-every 8 --adapt-decay 0.85 --adapt-swaps 256 --adapt-async 1`, `--vram-reserve-mib 1536`) with these settings for a PC with 64 GB RAM:
 
-#### Prefill Ladder (`--parallel 1`, `--max-context 262144`, Cold context, unique nonce, `max_tokens=1`)
+```sh
+--resident-budget-gib 48 --prefill auto:8192
+STRATA_UNBUFFERED_LOAD=1 STRATA_LEND_RESERVE=100
+STRATA_PREFILL_LAYER_MAJOR=1 STRATA_LM_HIP=1 STRATA_PREFILL_LM_TOKENS=32768
+```
+
+The experts do not all fit in 64 GB RAM, so some are read from the SSD. `STRATA_UNBUFFERED_LOAD=1` keeps those reads out of the page cache: with cached reads Linux moves memory that the GPU is using, and the driver then stops the GPU, for up to 29 s in our runs. Prompts were measured up to 210K tokens: 250K does not fit this RAM.
+
+#### Prefill Ladder (`--parallel 1`, `--max-context 262144`, Cold context, unique nonce, `max_tokens=1`, one run)
 
 | Target Tokens | Actual `prompt_n` | Prefill Speed | Wall Time |
 |---:|---:|---:|---:|
-| 2,048 | 2,055 | **807.1 tok/s** | 2.6 s |
-| 4,096 | 4,065 | **1,162.5 tok/s** | 3.5 s |
-| 8,192 | 8,250 | **1,999.4 tok/s** | 4.2 s |
-| 16,384 | 16,340 | **2,464.0 tok/s** | 6.7 s |
-| 32,768 | 32,632 | **2,580.0 tok/s** | 12.7 s |
-| 65,536 | 65,380 | **2,511.6 tok/s** | 26.1 s |
-| 131,072 | 130,678 | **2,589.0 tok/s** | 50.6 s |
-| 250,000 | 248,718 | **2,343.3 tok/s** | 106.3 s |
+| 2,048 | 2,050 | **274.0 tok/s** | 7.5 s |
+| 4,096 | 4,061 | **610.1 tok/s** | 6.7 s |
+| 8,192 | 8,238 | **1,124.9 tok/s** | 7.3 s |
+| 16,384 | 16,316 | **2,069.9 tok/s** | 7.9 s |
+| 32,768 | 32,580 | **2,214.6 tok/s** | 14.7 s |
+| 65,536 | 65,267 | **2,532.5 tok/s** | 25.8 s |
+| 131,072 | 130,459 | **2,583.7 tok/s** | 50.6 s |
+| 210,000 | 208,725 | **2,406.6 tok/s** | 86.9 s |
 
-#### Decode Scenarios (Cold KV, MTP `spec=4`)
+A prompt of any length reads the experts it needs once, which takes about 7 s here, so short prompts are slow. The `v0.6.0` table was higher at 2K-32K (807 tok/s at 2K, 2,580 at 32K) and for decode; we could not reproduce it on this PC with the older engine build it had before either (441 tok/s at 2K, 1,775 at 32K, 2,165 at 128K).
+
+#### Decode Scenarios (Cold KV, MTP `spec=4`, median of 3 runs)
 
 | Scenario | Temperature | Engine Speed | MTP Acceptance |
 |---|---:|---:|---:|
-| `prose` | 0.4 | **59.2 tok/s** | 60.9% |
-| `fib` | 0.4 | **83.8 tok/s** | 82.9% |
-| `json` | 0.0 | **70.8 tok/s** | 78.0% |
-| `code` | 0.0 | **99.5 tok/s** | 84.1% |
-| `repeat` | 0.0 | **83.2 tok/s** | 77.8% |
+| `prose` | 0.4 | **33.4 tok/s** | 46.8% |
+| `fib` | 0.4 | **60.8 tok/s** | 81.2% |
+| `json` | 0.0 | **49.0 tok/s** | 95.0% |
+| `code` | 0.0 | **83.4 tok/s** | 84.9% |
+| `repeat` | 0.0 | **57.1 tok/s** | 63.6% |
 
 #### 8-Task ReAct Agent Suite
 - Tool selection accuracy: **8/8 (100%)**
-- Decode throughput: **80.0 – 115.9 tok/s**
+- Decode throughput: **48.9 – 77.7 tok/s**
+- Five facts hidden in a 102,384-token prompt: **5/5** found
 
-#### 4-Way Concurrency Decode (`--parallel 4`, `--max-context 32768`, `max_tokens=128`, `temperature=0.0`)
+#### 4-Way Concurrency Decode (`v0.6.0`, not measured again; `--parallel 4`, `--max-context 32768`, `max_tokens=128`, `temperature=0.0`)
 
 | Concurrency | Wall Time | Total Tokens | Aggregate Throughput | Avg Per-Stream Speed |
 |---:|---:|---:|---:|---:|
@@ -128,42 +139,42 @@ hf download strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata \
 
 Mistral 5 NemoChonk support (upstream `strata-nemochonk` engine, PR #10138) merged into this fork on `feat/mistral5-nemochonk-nano` (PR #1), including the fork's ncx engine work, mixed-batch serve slots and KV quantization (`bf16|q8_0|q4_0`). Three silent-launch bugs found during bring-up are fixed since `v0.7.9`: the gfx12 WMMA indexer scorer was never dispatched on HIP (`__GFX12__` is a device-pass-only macro in a host function) and had two indexing bugs; the fused GDP WY gram kernel exceeded the gfx1201 LDS limit (and computed the transposed gram); the HIP grouped-expert kernels exceeded LDS and only computed the first 16 pairs per work item. `v0.7.10` restores 56-pair weight reuse on HIP within the LDS budget — B fragments decoded once per k-tile and reused across four register-held pair-tiles, activations read from global memory — and turns GDP WY off on RDNA4 (re-measured at 3.06 ms/token vs ~0.05 for the recurrence once the kernels actually launch). `nc_unit_test` is fully green (62 checks).
 
-Measured with `bench_protocol.py` (prefill ladder + decode scenarios, cold KV) on the production server (ncx engine, `Ultra` `.strata` pack + `DMTP5`, `--ctx 262144 --vram-reserve-mib 1024 --spec 1`, `perf.conf` below, chars/token 5.073), 2026-12-24, one run, no game session on the GPU.
+Measured with `bench_protocol.py` (prefill ladder + decode scenarios, cold KV) on the production server (ncx engine, `Ultra` `.strata` pack + `DMTP5`, `--ctx 262144 --vram-reserve-mib 1024 --spec 1`, `perf.conf` below, chars/token 5.073), 2026-12-25, prefill one run, no game session on the GPU.
 
 Prefill (cold KV, `timings.prompt_per_second`):
 
 | Length | Tokens | Speed | Wall |
 |---:|---:|---:|---:|
-| 2K | 2,048 | **1,420.9 tok/s** | 1.5 s |
-| 4K | 4,059 | **2,304.9 tok/s** | 1.8 s |
-| 8K | 8,212 | **3,619.5 tok/s** | 2.4 s |
-| 16K | 16,279 | **3,996.3 tok/s** | 4.1 s |
-| 32K | 32,535 | **4,025.8 tok/s** | 8.1 s |
-| 64K | 65,194 | **4,024.3 tok/s** | 16.8 s |
-| 128K | 130,389 | **3,697.0 tok/s** | 35.4 s |
-| 250K | 248,062 | **3,220.1 tok/s** | 77.5 s |
+| 2K | 2,049 | **1,368.2 tok/s** | 1.5 s |
+| 4K | 4,057 | **2,192.6 tok/s** | 1.9 s |
+| 8K | 8,210 | **3,390.5 tok/s** | 2.4 s |
+| 16K | 16,279 | **3,946.6 tok/s** | 4.1 s |
+| 32K | 32,535 | **3,972.5 tok/s** | 8.2 s |
+| 64K | 65,192 | **3,913.7 tok/s** | 16.7 s |
+| 128K | 130,390 | **3,699.2 tok/s** | 35.3 s |
+| 250K | 248,064 | **3,055.6 tok/s** | 81.3 s |
 
-Decode (`timings.predicted_per_second`; speculative decoding runs only at temperature 0):
+Decode (`timings.predicted_per_second`; speculative decoding runs only at temperature 0; median of 3 runs):
 
 | Scenario | Mode | Speed |
 |---|---|---:|
-| `prose` | AR, temp 0.4 | **62.1 tok/s** |
-| `fib` | AR, temp 0.4 | **60.6 tok/s** |
-| `json` | speculative, temp 0 | **65.7 tok/s** |
-| `code` | speculative, temp 0 | **80.9 tok/s** |
-| `repeat` | speculative, temp 0 | **179.5 tok/s** |
+| `prose` | AR, temp 0.4 | **67.2 tok/s** |
+| `fib` | AR, temp 0.4 | **62.2 tok/s** |
+| `json` | speculative, temp 0 | **68.7 tok/s** |
+| `code` | speculative, temp 0 | **80.1 tok/s** |
+| `repeat` | speculative, temp 0 | **183.6 tok/s** |
 
 Agent tool-call suite (8 tasks, `bench_protocol.py`): 8/8 passed,
-69.0-102.2 tok/s. (The nc engine with the UD-Q4_K_XL GGUF measured 395-417 tok/s prefill / 58-114 tok/s decode with MTP in `v0.7.9`; it remains available as the alternative engine.)
+74.6-101.7 tok/s. (The nc engine with the UD-Q4_K_XL GGUF measured 395-417 tok/s prefill / 58-114 tok/s decode with MTP in `v0.7.9`; it remains available as the alternative engine.)
 
 Concurrent requests (`--parallel 4`, `--ctx 262144`, coding prompts, temp 0, 384 tokens per stream, mean of 3 runs, wall clock including prefill):
 
 | Requests | Aggregate | Slowest stream (decode) |
 |---:|---:|---:|
-| 1 | **73.9 tok/s** | 73.2 tok/s |
-| 2 | **97.0 tok/s** | 51.2 tok/s |
-| 3 | **111.5 tok/s** | 39.1 tok/s |
-| 4 | **119.9 tok/s** | 30.4 tok/s |
+| 1 | **74.4 tok/s** | 80.8 tok/s |
+| 2 | **91.0 tok/s** | 50.6 tok/s |
+| 3 | **105.7 tok/s** | 40.0 tok/s |
+| 4 | **116.1 tok/s** | 33.6 tok/s |
 
 With `--parallel N` the ncx engine decodes all running requests in one mixed batch and shares prefill time fairly: the least-served prompt goes next in chunks of 4096 tokens, and running streams get decode time between chunks. While a 60K prompt was read beside two decoding streams, a short request that arrived later got its first token after 2.1 s, the streams paused for at most 1.7 s, and the long prompt took 26.0 s to its first token (16.4 s with only one short request beside it, measured with 8192-token chunks). A request running alone uses the single-stream path with full prefill chunks and MTP; in a mixed batch nothing is drafted. A request that arrives while a long prompt is being read alone can wait for that chunk (up to 32K tokens, about 8 s).
 
