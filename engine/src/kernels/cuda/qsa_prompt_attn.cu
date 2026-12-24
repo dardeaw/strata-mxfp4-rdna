@@ -2402,7 +2402,6 @@ bool launch_wmma(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
     }
     return true;
 }
-#endif
 
 // Staging for a chunk's V side: this wave's 64 dims of each cell, stored as raw 32 bytes (16B block 0 + 16B block 1),
 // plus the two block scales (block 2*warp holds dims [dim0,dim0+32), block 2*warp+1 holds [dim0+32,dim0+64)).
@@ -2927,6 +2926,8 @@ bool launch_wmma_q4(const float* q, const QsaAttnPools& pools, const int32_t* id
     }
     return true;
 }
+
+#endif   // __HIPCC__: the matrix-core prompt attention
 
 int g_pa_imma = -1;   // STRATA_PROMPT_ATTN_IMMA: -1 not read yet; qsa_prompt_attn_set_imma (tests) overrides it
 }  // namespace
