@@ -1165,6 +1165,93 @@ void test_replace_resident(bool pin) {
     std::cout << "replace_resident: pinned=" << pin << " exact_bytes=PASS\n";
 }
 
+// KV RAM SHARE: experts of the file tier live in the unused tail of a page-locked K/V array and leave before the K/V
+// reaches them; a prompt's file reads fill the places again.
+void test_kv_ram_share() {
+    using namespace strata::core;
+    using namespace strata::kernels::cpu;
+    TempDirectory dir;
+    std::string err;
+    constexpr int kExperts = 8;
+    require(expert_layout_load(dir.path.string(), 1, kExperts, err), err);
+    const size_t bytes = (size_t) BLOB;
+    std::vector<std::vector<uint8_t>> truth(kExperts, std::vector<uint8_t>(bytes));
+    {
+        std::ofstream out(dir.path / "experts.bin", std::ios::binary);
+        for (size_t e = 0; e < truth.size(); ++e) {
+            for (size_t i = 0; i < bytes; ++i) truth[e][i] = (uint8_t) ((i * 131u + e * 37u) ^ (i >> 8));
+            out.write((const char*) truth[e].data(), (std::streamsize) bytes);
+        }
+        require((bool) out, "fixture write failed");
+    }
+    FileExpertSource src;
+    ExpertCache cache;
+    require(src.open(dir.path.string(), 1, kExperts, err), err);
+    require(cache.open(2, 1, kExperts, BLOB, err), err);
+    for (int e : {2, 3}) {
+        const int slot = cache.admit(0, e);
+        require(slot >= 0 && cache.fill_slot_blocking(slot, truth[(size_t) e].data(), err), err);
+    }
+    const std::vector<std::pair<int32_t, int32_t>> rank{{0,0},{0,1},{0,2},{0,3},{0,4},{0,5},{0,6},{0,7}};
+    // VRAM: 2, 3; the RAM budget: 0, 1; on the file tier: 4..7
+    require(src.pin_cache_complement(cache, err, true, {}, -1, 0, 2 * bytes, &rank), err);
+    // a K/V array of 40 pages of 100 cells: room for three experts and a rest at its start
+    constexpr int64_t kPages = 40, kCells = 100;
+    const uint64_t page = (bytes * 3 + 3 * 4096 + bytes / 2) / (uint64_t) kPages + 1, total = page * (uint64_t) kPages;
+    void* kv = nullptr;
+    void* dev = nullptr;
+    require(cudaHostAlloc(&kv, (size_t) total, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+            cudaHostGetDevicePointer(&dev, kv, 0) == cudaSuccess, "K/V fixture allocation failed");
+    std::vector<FileExpertSource::KvPlace> places;
+    FileExpertSource::kv_places_of((uint8_t*) kv, (const uint8_t*) dev, total, page, kCells, src.kv_place_bytes(), places);
+    require(places.size() == 3, "wrong number of places");
+    for (const auto& q : places) {
+        const uint64_t off = (uint64_t) (q.host - (uint8_t*) kv);
+        require(off + bytes <= total && (uint64_t) (q.first_cell / kCells) * page <= off, "a place outside its cells");
+    }
+    require(places[0].first_cell > places[1].first_cell && places[1].first_cell > places[2].first_cell, "places overlap");
+    const int64_t low = places[2].first_cell, mid = places[1].first_cell, high = places[0].first_cell;
+    auto on_gpu = [&](int32_t, int32_t e) { return cache.slot_of(0, e) >= 0; };
+    require(src.kv_share_start(places, low, rank, on_gpu, err), err);
+    std::vector<uint8_t> actual(bytes);
+    auto same = [&](int e) { return src.copy_blob(0, e, actual.data()) && actual == truth[(size_t) e]; };
+    auto all_same = [&] { bool ok = true; for (int e = 0; e < kExperts; ++e) ok = ok && same(e); return ok; };
+    require(src.kv_share_held() == 3 && src.has_resident(0, 4) && src.has_resident(0, 5) && src.has_resident(0, 6) &&
+            !src.has_resident(0, 7) && !src.has_resident(0, 2), "the hottest file-tier experts are not the ones held");
+    require(src.kv_share_verify() == 0 && all_same(), "wrong bytes in the shared places");
+    require(src.pinned(0, 4) && src.device_alias(0, 4) != nullptr &&
+            cudaMemcpy(actual.data(), src.device_alias(0, 4), bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+            actual == truth[4], "the GPU does not read the shared place");
+    // the K/V grows over the lowest place: its expert goes, and the K/V's bytes hurt nobody
+    require(src.kv_share_claim(mid), "claim refused");
+    std::memset(kv, 0xA5, (size_t) ((uint64_t) (mid / kCells) * page));
+    require(src.kv_share_held() == 2 && !src.has_resident(0, 6) && src.kv_share_verify() == 0 && all_same(),
+            "growing the K/V lost or damaged an expert");
+    // an exchange with the VRAM tier works on a shared place
+    require(src.reserve_exchanges(1, err), err);
+    require(cudaMemcpy(src.exchange_buffer(0), cache.device_slot(0), bytes, cudaMemcpyDeviceToHost) == cudaSuccess, "D2H failed");
+    require(src.stage_exchange(0, 4, 2, 0), "stage rejected");
+    require(!src.kv_share_claim(high + kCells), "claimed beside a staged exchange");
+    require(cache.fill_slot_blocking(0, truth[4].data(), err), err);
+    require(src.commit_exchanges() == 1 && src.has_resident(0, 2) && !src.has_resident(0, 4) && src.kv_share_verify() == 0 &&
+            all_same(), "exchange in a shared place wrong");
+    // the whole context, then a short conversation: a prompt's reads fill the places, once published
+    require(src.kv_share_claim(kPages * kCells) && src.kv_share_held() == 0, "the K/V did not get all its RAM");
+    std::memset(kv, 0x5A, (size_t) total);
+    require(all_same() && src.kv_share_claim(low) && src.kv_share_held() == 0, "shrink wrong");
+    std::vector<int32_t> host_res(kExperts, -1);
+    host_res[4] = 0;   // the GPU holds 4 now: it is read like the others below, and not kept
+    require(all_same() && src.kv_share_held() == 0, "an expert joined the copy before it was published");
+    src.kv_share_publish(host_res.data());
+    require(src.kv_share_held() > 0 && !src.has_resident(0, 4) && src.kv_share_verify() == 0, "publish wrong");
+    require(same(5) && same(6) && same(7), "wrong bytes after publish");
+    src.kv_share_publish(host_res.data());
+    require(src.kv_share_held() == 3 && src.kv_share_verify() == 0 && all_same(), "the places are not full again");
+    src.close();
+    (void) cudaFreeHost(kv);
+    std::cout << "kv_ram_share: PASS\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1191,6 +1278,7 @@ int main(int argc, char** argv) {
             test_rotating_source(true, false);
             test_foresight_exchange(false);
             test_foresight_exchange(true);
+            test_kv_ram_share();
             test_replace_resident(true);
             test_replace_resident(false);
         }
