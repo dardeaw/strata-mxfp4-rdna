@@ -93,15 +93,7 @@ The experts do not all fit in 64 GB RAM, so some are read from the SSD. `STRATA_
 | 131,072 | 130,568 | **2,611.0 tok/s** | 50.1 s |
 | 210,000 | 208,903 | **2,447.4 tok/s** | 85.5 s |
 
-Short prompts wait for the SSD. About 10 GiB of the 59.8 GiB of experts fit neither in VRAM nor in RAM, and a prompt reads most of them once, at the 1.6 GB/s of this PC's SSD. With `--max-context 65536 --resident-budget-gib 52` only 4.9 GiB stay on the SSD (1.7 GB of RAM was left free, so this is the limit for 64 GB RAM):
-
-| Target Tokens | 262K context, 48 GiB | 64K context, 52 GiB |
-|---:|---:|---:|
-| 2,048 | 310.4 tok/s | **535.4 tok/s** |
-| 4,096 | 569.3 tok/s | **872.3 tok/s** |
-| 8,192 | 1,222.8 tok/s | **1,756.4 tok/s** |
-| 16,384 | 2,297.1 tok/s | **2,701.4 tok/s** |
-| 32,768 | **2,712.8 tok/s** | 2,580.8 tok/s |
+Short prompts wait for the SSD. About 10 GiB of the 59.8 GiB of experts fit neither in VRAM nor in RAM, and a prompt reads most of them once, at the 1.6 GB/s of this PC's SSD.
 
 The first prompt after a start is slower still. We could not reproduce the higher `v0.6.0` table on this PC.
 
