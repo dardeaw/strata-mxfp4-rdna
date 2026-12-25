@@ -9,8 +9,8 @@ Agent: 8-task ReAct suite (one tool call per task).
 import json, os, random, string, sys, time, urllib.request, urllib.error
 
 BASE = os.environ.get("BENCH_BASE", "http://127.0.0.1:8081")
-KEY = os.environ.get("BENCH_KEY", "changeme")
-OUT = os.environ.get("BENCH_OUT", "/home/user/bench67")
+KEY = os.environ.get("BENCH_KEY", "")
+OUT = os.environ.get("BENCH_OUT", "bench-results")
 LADDER = [2048, 4096, 8192, 16384, 32768, 65536, 131072, 250000]
 POST_TIMEOUT = 1500
 
