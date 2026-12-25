@@ -9873,7 +9873,8 @@ def serve(svc: Service, host="127.0.0.1", port=8095) -> ThreadingHTTPServer:
     svc.start_telemetry()
     httpd = Server((host, port), make_handler(svc))
     httpd.svc = svc
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    # shutdown() waits for the next poll, up to 0.5 s by default: the server tests alone spent minutes on that
+    threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
     return httpd
 
 
