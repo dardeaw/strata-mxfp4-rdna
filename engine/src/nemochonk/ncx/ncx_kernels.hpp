@@ -32,6 +32,9 @@ void launch_decode_f32(int code, const uint8_t* src, int rows, int cols, bool fw
 void launch_gather_embed(const __nv_bfloat16* table, const int* d_ids, int T, int H, __nv_bfloat16* out, cudaStream_t st);
 extern void (*g_probe)(const char*);
 extern int g_expert_mode;
+extern bool g_xbig;    // gfx12: fused INT8 expert kernels with 64 pairs per work item (ncx_expert_big_hip.inc)
+extern int g_xitems;  // exact number of 64-pair work items of the next launch_expert_pairs call, 0 = unknown
+extern int g_h_pairs;  // super-chunk prefill: pairs the compact h scratch holds (0 = every routed pair of the call fits)
 extern int g_trunk_dp;  // Ampere class: dp4a single-token trunk GEMV (ncx_sm86_trunk.cuh)
 extern int g_expert_i8;  // Ampere class (ncx_sm86_experts.cuh): 1 = int8 activations, 2 = 16-bit activations (two int8 planes); needs ExpertScratch::aq / as
 void set_expert_shapes(int w1r, int w2p, int int8);

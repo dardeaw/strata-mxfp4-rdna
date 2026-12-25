@@ -10,6 +10,7 @@ wiped the chat even with `--parallel 2`.  tools/inkling_mock_engine.py --cache-m
 """
 from __future__ import annotations
 
+import os
 import json
 import sys
 import tempfile
@@ -103,7 +104,8 @@ class SlotRouting(unittest.TestCase):
         self.assertReused(t3, "turn 3 (the chat is back in the slot)")
 
     def server_log_after(self, parallel, requests):
-        with tempfile.TemporaryDirectory() as td:
+        # On Windows terminate() ends the server at once, and its engine a moment later: until then it holds its log file in this folder open.
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=os.name == "nt") as td:
             with Harness(Path(td), parallel=parallel) as h:
                 c = Client(f"http://127.0.0.1:{h.port}")
                 msgs = conversation("A")

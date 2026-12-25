@@ -84,6 +84,13 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
         num("attention.indexer.key_length", g.idx_key_dim);
     }
     g.n_layers = block_count - g.n_mtp_layers;
+    // A tail this build does not read (a Flash-Next file with its MTP block inside, 49 = 48 + 1): the same rule as the
+    // guard's read_geometry, so both see the trunk.  n_mtp_layers stays 0: the drafts come from --mtp.
+    if (family != strata::ModelFamily::Qwen35Moe && kCompiledGeometry.n_mtp_layers == 0) {
+        int64_t tail = 0;
+        num("nextn_predict_layers", tail);
+        if (tail > 0 && g.n_layers - tail == kCompiledGeometry.n_layers) g.n_layers -= tail;
+    }
     g.ssm_conv_channels = 2 * g.ssm_state_size * g.ssm_k_heads + g.ssm_value_dim;
     if (const strata::MetaValue* v = meta.get("tokenizer.ggml.tokens"))
         if (v->type == strata::MetaType::ARRAY && v->count > 0) g.n_vocab = (int64_t) v->count;

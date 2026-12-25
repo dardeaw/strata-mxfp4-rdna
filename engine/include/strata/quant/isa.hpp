@@ -33,6 +33,7 @@ struct Caps {
     bool avx512 = false;    ///< AVX-512 F, DQ, BW, VL with OS support
     bool avx512_vnni = false;
     bool avx_vnni = false;
+    bool avx_vnni_int8 = false;   ///< AVX-VNNI-INT8 (Arrow Lake, Lunar Lake)
     bool neon = false;      ///< arm64
     bool dotprod = false;
     bool i8mm = false;

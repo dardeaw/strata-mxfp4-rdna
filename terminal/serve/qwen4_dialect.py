@@ -27,6 +27,17 @@ SAMPLING_NON_THINKING = {"temperature": 0.7, "top_p": 0.95, "top_k": 40, "min_p"
 EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
           "low": "low", "medium": "high", "high": "xhigh", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
 
+# Qwen4 always thinks here, at least at this level: a request or a server start that turns thinking off (`enable_thinking: false`,
+# `reasoning_effort: none`, Anthropic's `thinking: disabled`, `--think off`) gets it instead.  Without thinking this model writes its
+# reasoning into the answer in long agent chats, and the next turns go on from that text.
+MIN_EFFORT = "low"
+
+
+def _with_floor(kwargs: dict) -> dict:
+    if kwargs.get("enable_thinking") is False or kwargs.get("reasoning_effort") == "off":
+        return {**{k: v for k, v in kwargs.items() if k != "enable_thinking"}, "reasoning_effort": MIN_EFFORT}
+    return kwargs
+
 
 def is_qwen4_template(source: str) -> bool:
     """True for the Qwen4 template: the effort header and the Qwen3-coder tool-call form together."""
@@ -63,7 +74,7 @@ def template_kwargs(kwargs: dict) -> dict:
         out.pop("reasoning_effort", None)
     elif out.get("enable_thinking") is True and out.get("reasoning_effort") == "off":
         out.pop("reasoning_effort")
-    return out
+    return _with_floor(out)
 
 
 def thinking_enabled(kwargs: dict) -> bool:

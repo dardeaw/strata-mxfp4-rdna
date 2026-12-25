@@ -1,5 +1,82 @@
 # Changelog
 
+## v0.8.0 — Concurrent NemoChonk, Faster Prefill, Qwen4 Always Thinks — 2026-12-25
+
+Release [`v0.8.0`](https://github.com/dardeaw/strata-mxfp4-rdna/releases/tag/v0.8.0).
+Source: `main` on top of v0.7.14. All numbers: RX 9070 16 GB (`gfx1201`), cold K/V,
+`bench_protocol.py`; the full tables are in the README.
+
+### Behaviour change
+- **Qwen4-35B-A3B always thinks.** A request that turns thinking off
+  (`enable_thinking: false`, `reasoning_effort: none`, Anthropic's
+  `thinking: disabled`) or a server started with thinking off now runs at
+  `low`. Without thinking the model wrote its reasoning into the answer in
+  long agent chats and went on from that text in the next turns.
+
+### NemoChonk-Nano-95B-A7B (Mistral 5 Nano)
+- **Concurrent requests** (`--parallel N`): all running requests decode in one
+  mixed batch and prompts share prefill time fairly. Aggregate with 1 / 2 / 3 /
+  4 requests: 74.4 / 91.0 / 105.7 / 116.1 tok/s.
+- **Prefill**: 32K 3,973 tok/s, 128K 3,699 tok/s, 250K 3,056 tok/s (v0.7.11's
+  README table: 1,789 tok/s at 32K, with the Compact pack at a 128K context).
+- **Chats with pictures** keep their prefix cache with `--parallel`, and a
+  picture already seen is not encoded again. A follow-up on a 12K-token chat
+  with two pictures answers in 0.5 s.
+- The README says which model files to download.
+
+### Qwen4-35B-A3B
+- MTP drafts for every batch slot. Aggregate with 1 / 2 / 3 / 4 requests:
+  162.1 / 164.0 / 180.4 / 187.6 tok/s.
+- Prefill: 32K 5,663 tok/s, 128K 5,299 tok/s, 250K 4,771 tok/s. Decode numbers in
+  the README now include low thinking.
+- Restored: serving a `.strata` build on the standalone `strata-q4-lite`
+  engine (GEN keys, start arguments, pictures), lost in the 2026-12-20 merge.
+
+### Qwen3.8-Flash-Next
+- **The model file loads again.** Since the 2026-12-20 merge the engine refused
+  a GGUF that carries its own MTP layer, the file the README recommends.
+- **Long prompts on a PC with 64 GB RAM**: 64K 2,532 tok/s, 128K 2,584 tok/s,
+  210K 2,407 tok/s (1,998 / 2,165 / 2,195 with the engine build and settings
+  this PC had before). Layer-major prompts (`STRATA_PREFILL_LAYER_MAJOR=1
+  STRATA_LM_HIP=1`) now run the fused int8 kernels on AMD cards, so each expert
+  is read once per 32K tokens.
+- **Far shorter GPU pauses**: with `STRATA_UNBUFFERED_LOAD=1` the expert reads bypass
+  the page cache. The longest pause in a run went from 29 s to 2.5 s.
+- New `STRATA_LEND_RESERVE=0..100` (opt-in): how much of the expert cache lent
+  to a prompt also stays in RAM. 100 was fastest for prompts here.
+- Prompts below 32K and decode are slower than the `v0.6.0` README table, which
+  we could not reproduce on this PC; the README has the new numbers.
+
+### CPU: AVX-VNNI for MXFP4
+- Experts on the CPU use AVX-VNNI on Intel Arrow Lake and other CPUs that have
+  it but no AVX-512. Bit-identical; 26-41% faster per core on cached data. With
+  all cores RAM is the limit, and decode did not get measurably faster.
+  `STRATA_NO_MXFP4_VNNI=1` turns it off.
+
+### Server fixes, every model
+- **Thinking budgets work again.** The Simplified-to-Traditional converter held
+  back the last characters of every text, so `reasoning_budget_tokens` never
+  ended a thought, a forced tool call after thinking was never opened, and a
+  reply ending in broken tool-call markup was never written again. It holds
+  back only text that may still become a longer dictionary word.
+- The JSON-lines output of a runtime start is JSON only; importing the server no longer
+  writes to stdout.
+- Layer splits start again (`cuda_archs_of` was missing).
+- Setup offers contexts up to 256K, not 1M, for the own-path models.
+
+### Build and CI
+- The HIP, CUDA and CPU presets configure again: the CMake files named sources
+  this fork does not have.
+- The CUDA and Metal builds compile again. An RX 9070 (`gfx1201`) build no longer
+  sets a batch window that the headers refuse to compile.
+- Tests, docs checks and the settings register match the code; no test was
+  skipped or disabled.
+
+### Known limits
+- Qwen4 with several requests at once: the response often leaves out the decode
+  speed of a stream (`predicted_per_second` is null). The text is complete.
+- Qwen4 and Qwen3.8-Flash-Next: with several requests running at once, a chat
+  with pictures is read again each turn. One request at a time keeps its cache.
 ## v0.7.7 — Elastic K/V floor retry + KV streaming production config — 2026-12-12
 
 Release [`v0.7.7`](https://github.com/dardeaw/strata-mxfp4-rdna/releases/tag/v0.7.7).

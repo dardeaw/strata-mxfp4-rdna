@@ -2749,6 +2749,43 @@ __device__ __forceinline__ void d_gdp_wy_invert_warp(float (&L)[96][97], int blk
     }
 }
 
+// d_gdp_wy_invert<32 / 64> for one wave = NR rows x 32 columns: the lane is the column, the row operands sit in registers and are broadcast with v_readlane, so an inner-product step costs
+// one conflict-free LDS load per wave instead of two loads per result. Same fma chain per element as d_gdp_wy_invert; only products with a known zero of the triangular factors are left out.
+template <int M>
+__device__ __forceinline__ void d_gdp_wy_invert_wide(float (&L)[96][97], int warp, int lane) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+    static_assert(M == 32 || M == 64, "M");
+    constexpr int NR = M == 64 ? 8 : 4;             // rows M .. M + 31 over the 8 waves
+    const int c0 = M == 64 ? (warp & 1) * 32 : 0;   // 32-column half
+    const int r0 = M + (M == 64 ? (warp >> 1) : warp) * NR, col = c0 + lane;
+    #pragma unroll 1
+    for (int phase = 0; phase < 2; ++phase) {
+        float x[NR];
+        #pragma unroll
+        for (int r = 0; r < NR; ++r) x[r] = 0.0f;
+        // phase 0: L21 * inv(L11) (inv(L11)[p][col] = 0 for p < col); phase 1: inv(L22) * that (inv(L22)[row][p] = 0 for p > row)
+        const int pb = phase ? M : c0, pe = phase ? M + 32 : M;
+        #pragma unroll 1
+        for (int pt = pb; pt < pe; pt += 32) {
+            uint32_t a[NR];
+            #pragma unroll
+            for (int r = 0; r < NR; ++r) a[r] = __float_as_uint(L[r0 + r][pt + lane]);
+            const int n = phase ? min(32, r0 + NR - pt) : 32;
+            #pragma unroll 4
+            for (int k = 0; k < n; ++k) {
+                const float b = L[pt + k][col];
+                #pragma unroll
+                for (int r = 0; r < NR; ++r) x[r] = fmaf(__uint_as_float(__builtin_amdgcn_readlane(a[r], k)), b, x[r]);
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int r = 0; r < NR; ++r) L[r0 + r][col] = phase ? -x[r] : x[r];
+        __syncthreads();
+    }
+#endif
+}
+
 __global__ void __launch_bounds__(256) k_gdp_wy_b16_gfwu(GdpWyB16* __restrict__ blocks) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
     typedef _Float16 bf8 __attribute__((ext_vector_type(8)));
@@ -2817,8 +2854,8 @@ __global__ void __launch_bounds__(256) k_gdp_wy_b16_gfwu(GdpWyB16* __restrict__ 
         }
         __syncthreads();
         d_gdp_wy_invert<16>(L);
-        d_gdp_wy_invert<32>(L);
-        d_gdp_wy_invert<64>(L);
+        d_gdp_wy_invert_wide<32>(L, warp, lane);
+        d_gdp_wy_invert_wide<64>(L, warp, lane);
     }
     // 5. Write r[160][96] (bf16), wu[96..127][192] (bf16), and total
     for (int p = id; p < 32 * 96; p += 256) {
@@ -3659,6 +3696,71 @@ __global__ void __launch_bounds__(128) k_dsa_indexer_scores_wmma(const __nv_bflo
 #endif
 }
 
+// The same scores for a full prefill tile: 128 query tokens x 128 keys per block. Eight warps of 16 tokens share the staged keys and each query fragment
+// serves eight key tiles, so a pair costs a quarter of the traffic of the 32 x 32 block. Same operations in the same order per score: bit-identical.
+__global__ void __launch_bounds__(256) k_dsa_indexer_scores_wmma128(const __nv_bfloat16* __restrict__ q_idx,
+                                                                    const __nv_bfloat16* __restrict__ w_idx,
+                                                                    const __nv_bfloat16* __restrict__ idx_k_cache,
+                                                                    float* __restrict__ scores,
+                                                                    int pos_start, int T, int score_stride, int idx_heads, float w_scale) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+    __shared__ __align__(16) __nv_bfloat16 smK[128][136];
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int hh = lane >> 4, n = lane & 15;
+    const int tok0 = blockIdx.y * 128 + warp * 16;
+    if ((int)blockIdx.y * 128 >= T) return;
+    const int pos0 = blockIdx.x * 128;
+    for (int i = tid; i < 128 * 16; i += 256) {
+        const int r = i >> 4, c8 = i & 15;
+        const int p = pos0 + r;
+        *reinterpret_cast<uint4*>(&smK[r][c8 * 8]) = (p < pos_start + T) ? *reinterpret_cast<const uint4*>(idx_k_cache + (int64_t)p * 128 + c8 * 8) : make_uint4(0u, 0u, 0u, 0u);
+    }
+    __syncthreads();
+    if (tok0 >= T) return;
+    nc_idx_f8 accS[8];
+    #pragma unroll
+    for (int kt = 0; kt < 8; ++kt) accS[kt] = nc_idx_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    const int my_tok_base = tok0 + 8 * hh;
+    for (int h = 0; h < idx_heads; ++h) {
+        nc_idx_f8 c[8];
+        #pragma unroll
+        for (int kt = 0; kt < 8; ++kt) c[kt] = nc_idx_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        #pragma unroll
+        for (int d0 = 0; d0 < 128; d0 += 16) {
+            const nc_idx_bf8 af = *reinterpret_cast<const nc_idx_bf8*>(q_idx + ((int64_t)(tok0 + n) * idx_heads + h) * 128 + d0 + 8 * hh);
+            #pragma unroll
+            for (int kt = 0; kt < 8; ++kt) {
+                const nc_idx_bf8 bf = *reinterpret_cast<const nc_idx_bf8*>(&smK[kt * 16 + n][d0 + 8 * hh]);
+                c[kt] = nc_idx_wmma(af, bf, c[kt]);
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float wgt = nc_bf16_to_f32_dev(w_idx[(int64_t)(my_tok_base + i) * idx_heads + h]) * w_scale;
+            #pragma unroll
+            for (int kt = 0; kt < 8; ++kt) accS[kt][i] = fmaf(fmaxf(c[kt][i], 0.f), wgt, accS[kt][i]);
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int tk = my_tok_base + i;
+        #pragma unroll
+        for (int kt = 0; kt < 8; ++kt) {
+            const int p = pos0 + kt * 16 + n;
+            if (tk < T && p <= pos_start + tk) scores[(int64_t)tk * score_stride + p] = accS[kt][i];
+        }
+    }
+#else
+    (void)q_idx; (void)w_idx; (void)idx_k_cache; (void)scores; (void)pos_start; (void)T; (void)score_stride; (void)idx_heads; (void)w_scale;
+#endif
+}
+// Clear the histogram + counters of every row (the candidate list behind them is written before it is read).
+__global__ void k_dsa_clear11(uint32_t* __restrict__ g_hist, int hist_stride) {
+    uint32_t* r = g_hist + (int64_t)blockIdx.y * hist_stride;
+    for (int i = threadIdx.x; i < 2052; i += blockDim.x) r[i] = 0u;
+}
+
 #endif  // STRATA_USE_HIP
 
 // Tensor Core (sm_80+/sm_89/sm_120a) DSA Lightning Indexer prefill scorer:
@@ -4012,9 +4114,15 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
     // out (the vec scorer then always runs). The runtime sm>=120 check is the real gate
     // (kernel bodies are empty on non-gfx12 device passes and are never launched then).
     if (use_tc && idx_dim == 128 && idx_heads <= 8 && !std::getenv("NCX_NO_WMMA_IDX") && nc_device_sm_version(0) >= 120) {
-        dim3 grid_w((max_kv + 31) / 32, (T + 31) / 32);
-        k_dsa_indexer_scores_wmma<<<grid_w, 128, 0, stream>>>(
-            q_idx, w_idx, idx_k_cache, score_scratch, pos_start, T, max_kv, idx_heads, w_scale);
+        static const bool wide = !std::getenv("NCX_IDX_W32");
+        if (wide && T >= 64) {
+            k_dsa_indexer_scores_wmma128<<<dim3((max_kv + 127) / 128, (T + 127) / 128), 256, 0, stream>>>(
+                q_idx, w_idx, idx_k_cache, score_scratch, pos_start, T, max_kv, idx_heads, w_scale);
+        } else {
+            dim3 grid_w((max_kv + 31) / 32, (T + 31) / 32);
+            k_dsa_indexer_scores_wmma<<<grid_w, 128, 0, stream>>>(
+                q_idx, w_idx, idx_k_cache, score_scratch, pos_start, T, max_kv, idx_heads, w_scale);
+        }
         if (scores_only) return;
         // fall through to topk selection below (scores are in score_scratch)
         goto indexer_topk;
@@ -4041,7 +4149,11 @@ indexer_topk:
             else g_scratch11_cap = need;
         }
         if (g_scratch11) {
-            cudaMemsetAsync(g_scratch11, 0, need * sizeof(uint32_t), stream);
+#if defined(STRATA_USE_HIP)
+            k_dsa_clear11<<<dim3(1, T), 256, 0, stream>>>(g_scratch11, hist_stride);
+#else
+                cudaMemsetAsync(g_scratch11, 0, need * sizeof(uint32_t), stream);
+#endif
             const int nb = std::min(82, (max_kv + 1023) / 1024);
             k_dsa_hist11<<<dim3(nb, T), 256, 0, stream>>>(score_scratch, max_kv, g_scratch11, max_kv, hist_stride, pos_start);
             k_dsa_find_bin11<<<dim3(1, T), 256, 0, stream>>>(g_scratch11, hist_stride, topk);
@@ -4501,6 +4613,17 @@ typedef float nc_mqa_f8 __attribute__((ext_vector_type(8)));
 __device__ __forceinline__ nc_mqa_f8 nc_mqa_wmma(const nc_mqa_bf8& a, const nc_mqa_bf8& b, const nc_mqa_f8& c) {
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
 }
+// value of lane ^ M (M < 16) through v_permlane16: a plain VALU move, where __shfl_xor_sync goes through the LDS (ds_bpermute)
+template <int M> __device__ __forceinline__ float nc_row_xor(float v) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+    constexpr uint32_t lo = M == 1 ? 0x67452301u : M == 2 ? 0x54761032u : M == 4 ? 0x32107654u : 0xFEDCBA98u;
+    constexpr uint32_t hi = M == 1 ? 0xEFCDAB89u : M == 2 ? 0xDCFE98BAu : M == 4 ? 0xBA98FEDCu : 0x76543210u;
+    const uint32_t u = __float_as_uint(v);
+    return __uint_as_float(__builtin_amdgcn_permlane16(u, u, lo, hi, false, false));
+#else
+    return __shfl_xor_sync(0xffffffffu, v, M);
+#endif
+}
 template <int NW>
 __global__ void __launch_bounds__(NW * 32) k_mqa_attn_wmma(const __nv_bfloat16* __restrict__ q,
                                                            const __nv_bfloat16* __restrict__ k,
@@ -4541,6 +4664,9 @@ __global__ void __launch_bounds__(NW * 32) k_mqa_attn_wmma(const __nv_bfloat16* 
             if (p >= 0) {
                 *reinterpret_cast<uint4*>(&smK[r][c8 * 8]) = *reinterpret_cast<const uint4*>(k + (int64_t)p * HD + c8 * 8);
                 *reinterpret_cast<uint4*>(&smV[r][c8 * 8]) = *reinterpret_cast<const uint4*>(v + (int64_t)p * HD + c8 * 8);
+            } else {  // masked position: LDS starts out with whatever ran before, and its weight is 0, but 0 * Inf / NaN garbage is not
+                *reinterpret_cast<uint4*>(&smK[r][c8 * 8]) = make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4*>(&smV[r][c8 * 8]) = make_uint4(0u, 0u, 0u, 0u);
             }
         }
         __syncthreads();
@@ -4559,8 +4685,7 @@ __global__ void __launch_bounds__(NW * 32) k_mqa_attn_wmma(const __nv_bfloat16* 
             const int p = tile + n;
             float x = (p < top && idx_row[p] >= 0) ? c8[i] * 0.0625f : -FLT_MAX;
             c8[i] = x;
-            #pragma unroll
-            for (int mask = 1; mask < 16; mask <<= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, mask));
+            x = fmaxf(x, nc_row_xor<1>(x)); x = fmaxf(x, nc_row_xor<2>(x)); x = fmaxf(x, nc_row_xor<4>(x)); x = fmaxf(x, nc_row_xor<8>(x));
             const float nm = fmaxf(m[i], x);
             alpha[i] = (m[i] == -FLT_MAX) ? 0.f : __expf(m[i] - nm);
             m[i] = nm;
@@ -4569,8 +4694,7 @@ __global__ void __launch_bounds__(NW * 32) k_mqa_attn_wmma(const __nv_bfloat16* 
         for (int i = 0; i < 8; ++i) {
             float p = (c8[i] == -FLT_MAX) ? 0.f : __expf(c8[i] - m[i]);
             c8[i] = p;
-            #pragma unroll
-            for (int mask = 1; mask < 16; mask <<= 1) p += __shfl_xor_sync(0xffffffffu, p, mask);
+            p += nc_row_xor<1>(p); p += nc_row_xor<2>(p); p += nc_row_xor<4>(p); p += nc_row_xor<8>(p);
             s[i] = fmaf(s[i], alpha[i], p);
             smP[w][8 * hh + i][n] = c8[i];
         }

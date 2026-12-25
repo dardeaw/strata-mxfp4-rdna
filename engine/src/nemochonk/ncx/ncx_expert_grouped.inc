@@ -230,6 +230,7 @@ __global__ void __launch_bounds__(256) k_expert_w2_m(const ExpDesc* __restrict__
 
 #else
 #include "ncx_expert_grouped_hip.inc"
+#include "ncx_expert_big_hip.inc"
 #endif  // !STRATA_USE_HIP
 
 struct GroupedScratch {
@@ -324,13 +325,43 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
             k_group_pairs_t<NCX_GPC_EFF><<<1, 1024, 0, st>>>(d_ids, d_pairs, np, g_gs.order, g_gs.wl, g_gs.wl + g_gs.cap2, g_gs.wl + 2 * g_gs.cap2, g_gs.ng);
             ncx_i8d::launch_i8_w1_dp(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.z, e8p, K10, sc.h, need2, g_cur_T, st);
         } else {
+            if (g_xbig) {
+                { int e2; if (std::frexp(clamp_scale, &e2) != 0.5f) return false; }  // the fused activation multiplies by the exact reciprocal of a power of two
+                constexpr int NT = XB_NT;
+                static int8_t* t8 = nullptr; static float* t8s = nullptr; static int t8_cap = 0;
+                static float* asc = nullptr; static int asc_cap = 0;
+                if (2 * g_cur_T > t8_cap) {
+                    if (t8) { cudaFree(t8); cudaFree(t8s); }
+                    t8_cap = 2 * g_cur_T;
+                    if (cudaMalloc(&t8, (size_t)t8_cap * 768) != cudaSuccess || cudaMalloc(&t8s, (size_t)t8_cap * 24) != cudaSuccess) { cudaGetLastError(); t8_cap = 0; return false; }
+                    g_tok_dirty = true;
+                }
+                if (np > asc_cap) {
+                    if (asc) cudaFree(asc);
+                    asc_cap = std::max(np, 40960);
+                    if (cudaMalloc(&asc, (size_t)asc_cap * 128) != cudaSuccess) { cudaGetLastError(); asc_cap = 0; return false; }
+                }
+                const int items = g_xitems > 0 ? g_xitems : 512 + (np + 16 * NT - 1) / (16 * NT);  // the caller that knows the pair counts passes the exact number of work items
+                int8_t* a8 = reinterpret_cast<int8_t*>(sc.a);
+                k_group_pairs_t<16 * NT><<<1, 1024, 0, st>>>(d_ids, d_pairs, np, g_gs.order, g_gs.wl, g_gs.wl + g_gs.cap2, g_gs.wl + 2 * g_gs.cap2, g_gs.ng);
+                if (g_tok_dirty) k_tok_act8_i8_prep<<<g_cur_T, 192, 0, st>>>(sc.z, g_cur_T, t8, t8s);
+                g_tok_dirty = false;
+                k_xb_w1a<true, NT><<<dim3(16, items), 512, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, t8, t8s, e8p, K10, g_cur_T, clamp_scale, a8, asc);
+                k_xb_w1a<false, NT><<<dim3(16, items), 512, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, t8, t8s, e8p, K10, g_cur_T, clamp_scale, a8, asc);
+                if (g_probe) g_probe("x_w1");
+                k_xb_w2<true, NT><<<dim3(3, items), 512, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, a8, asc, e8p, sc.y);
+                k_xb_w2<false, NT><<<dim3(3, items), 512, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, a8, asc, e8p, sc.y);
+                if (g_probe) g_probe("x_w2");
+                return cudaGetLastError() == cudaSuccess;
+            }
             // 56-pair items; activations are prepacked to fp16 in grouped order (k_group_act16_prep)
             // and k_expert_w1_w56 decodes each B fragment once for 4 register pair-tiles -- no
             // activation smem, so the 64 KiB gfx12 LDS is not a constraint.
             k_group_pairs_t<NCX_GPC><<<1, 1024, 0, st>>>(d_ids, d_pairs, np, g_gs.order, g_gs.wl, g_gs.wl + g_gs.cap2, g_gs.wl + 2 * g_gs.cap2, g_gs.ng);
             static _Float16* g_act16 = nullptr;
             static int g_act16_cap = 0;
-            if (np + 128 > g_act16_cap) {
+            static const bool act16_used = !(std::getenv("NCX_GRP_I8") != nullptr && (std::atoi(std::getenv("NCX_GRP_I8")) & 1) != 0);
+            if (act16_used && np + 128 > g_act16_cap) {
                 if (g_act16) cudaFree(g_act16);
                 g_act16_cap = np + 128;
                 if (cudaMalloc(&g_act16, (size_t)g_act16_cap * 768 * sizeof(_Float16)) != cudaSuccess) { cudaGetLastError(); g_act16 = nullptr; g_act16_cap = 0; return false; }
@@ -381,7 +412,8 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
                         cudaGetLastError(); g_act8i_cap = 0; return false;
                     }
                 }
-                k_tok_act8_i8_prep<<<g_cur_T, 192, 0, st>>>(sc.z, g_cur_T, g_act8i, g_act8i_sc);
+                if (g_tok_dirty) k_tok_act8_i8_prep<<<g_cur_T, 192, 0, st>>>(sc.z, g_cur_T, g_act8i, g_act8i_sc);
+                g_tok_dirty = false;
                 static const int mx_spec1 = std::getenv("NCX_MX_SPEC") ? std::atoi(std::getenv("NCX_MX_SPEC")) : 0;
                 if (mx_spec1 == 1) {
                     k_expert_w1_mx_i8<false><<<dim3(4096 / 256, need2), 512, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, g_act8i, g_act8i_sc, K10, g_cur_T, sc.h);
@@ -459,7 +491,7 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
         }
         k_expert_act4_i4<<<dim3(4096 / 128, np), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, g_abuf4i, g_abuf4i_sc);
     } else if (grp_i8_a2) {
-        const int need_p2 = std::max(np + 128, g_cur_T * K10 + 128);
+        const int need_p2 = std::max(np + 128, 40960);
         if (need_p2 > g_abuf8i_cap) {
             if (g_abuf8i_sc) cudaFree(g_abuf8i_sc);
             g_abuf8i_cap = need_p2 + 512;
@@ -467,7 +499,7 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
                 cudaGetLastError(); g_abuf8i_cap = 0; return false;
             }
         }
-        k_expert_act8_i8<<<dim3(4096 / 128, np), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, g_abuf8i, g_abuf8i_sc);
+        k_expert_act8_i8<<<dim3(4096 / 128, np), 128, 0, st>>>(tab, d_ids, g_gs.order, sc.h, clamp_scale, g_abuf8i, g_abuf8i_sc);
     } else if (grp_fp8_a2) {
         if (np + 128 > g_abuf8_cap) {
             if (g_abuf8_sc) cudaFree(g_abuf8_sc);

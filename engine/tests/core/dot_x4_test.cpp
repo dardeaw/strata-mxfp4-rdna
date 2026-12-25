@@ -109,9 +109,53 @@ void verify_x4_type(Type wt, Type at, int n) {
     std::printf("dot_x4_test: %s (%s) vs %s PASS (n=%d, 16x4 rows)\n", wi->name, k4->name, k1->name, n);
 }
 
+// MXFP4 with AVX-VNNI: the 1-row and 4-row kernels give the bits of the Avx2 contract's other kernels (even and odd block counts)
+void verify_mxfp4_bits(int n) {
+    const DotKernel* all[16];
+    const int count = dot_kernels(Type::MXFP4, Arith::Avx2, all, 16);
+    const DotX4Kernel* k4 = dot_x4_kernel(Type::MXFP4, Arith::Avx2);
+    const size_t w_row = row_bytes((int) Type::MXFP4, n), a_row = row_bytes((int) Type::Q8_0, n);
+    std::vector<uint8_t> w(4 * w_row), a(a_row);
+    std::mt19937 rng(20261225u + (unsigned) n);
+    int ran = 0;
+    for (int trial = 0; trial < 200; ++trial) {
+        for (auto& b : w) b = (uint8_t) rng();
+        for (size_t i = 0; i < w.size(); i += 17) w[i] = (uint8_t) (110 + rng() % 24);
+        for (size_t i = 0; i < a.size(); i += 34) {
+            const uint16_t h = (uint16_t) (((8u + rng() % 8u) << 10) | (rng() & 0x3FFu));
+            std::memcpy(&a[i], &h, 2);
+            for (int k = 0; k < 32; ++k) a[i + 2 + (size_t) k] = (uint8_t) (int8_t) ((int) (rng() % 255) - 127);
+        }
+        float ref[4] = {}, got[4] = {};
+        bool have = false;
+        for (int i = count - 1; i >= 0; --i) {   // the last at Isa::Avx2 is the plain AVX2 kernel: the reference
+            if (all[i]->isa != Isa::Avx2 || !isa_ok(Isa::Avx2)) continue;
+            for (int r = 0; r < 4; ++r) all[i]->fn(n, have ? &got[r] : &ref[r], w.data() + (size_t) r * w_row, a.data());
+            if (have && std::memcmp(ref, got, sizeof ref) != 0) {
+                std::fprintf(stderr, "dot_x4_test FAIL: %s differs from AVX2 (n=%d)\n", all[i]->name, n);
+                std::abort();
+            }
+            ran += have;
+            have = true;
+        }
+        if (have && k4 != nullptr && k4->isa == Isa::Avx2) {
+            k4->fn(n, got, w.data(), w_row, a.data());
+            if (std::memcmp(ref, got, sizeof ref) != 0) {
+                std::fprintf(stderr, "dot_x4_test FAIL: %s differs from AVX2 (n=%d)\n", k4->name, n);
+                std::abort();
+            }
+            ++ran;
+        }
+    }
+    std::printf("dot_x4_test: MXFP4 bits n=%d: %d comparisons, x4 = %s\n", n, ran, k4 != nullptr ? k4->name : "none");
+}
+
 }  // namespace
 
 int main() {
+    verify_mxfp4_bits(2048);
+    verify_mxfp4_bits(512);
+    verify_mxfp4_bits(96);
     verify_x4_type(Type::Q4_0,   Type::Q8_0, 2048);
     verify_x4_type(Type::MXFP4,  Type::Q8_0, 2048);
     verify_x4_type(Type::Q4_K,   Type::Q8_K, 2048);

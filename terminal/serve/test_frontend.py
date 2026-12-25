@@ -1,14 +1,21 @@
 """Chat history normalization before rendering the model's prompt."""
 import copy
+import os
 from pathlib import Path
 import unittest
+from unittest import mock
 
 from serve.frontend import ChatTemplate, anthropic_to_messages, openai_to_messages, require_messages
+from serve import history_dedup
 from serve.server import ByteTokenizer, MockEngine, Service
 
 
 class EmptyAssistantHistory(unittest.TestCase):
     def setUp(self):
+        # the same turn three times: serve/history_dedup.py would fold it, and this test is about the empty replies alone
+        patch = mock.patch.dict(os.environ, {history_dedup.ENV: "0"})
+        patch.start()
+        self.addCleanup(patch.stop)
         self.template = ChatTemplate(Path(__file__).with_name("chat_template.jinja"))
         tok = ByteTokenizer()
         self.service = Service(MockEngine(tok, "ok"), tok, self.template)

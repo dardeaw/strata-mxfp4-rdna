@@ -238,7 +238,7 @@ MtpDrafter::~MtpDrafter() {
     if (h_cparams_) cudaFreeHost(h_cparams_);
     if (h_chist_) cudaFreeHost(h_chist_);
     if (h_q_) cudaFreeHost(h_q_);
-    if (cs_) cudaStreamDestroy(cs_);
+    if (cs_ && owns_cs_) cudaStreamDestroy(cs_);
     if (side_) cudaStreamDestroy(side_);
     if (sh_fork_) cudaEventDestroy(sh_fork_);
     if (sh_join_) cudaEventDestroy(sh_join_);
@@ -614,6 +614,19 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     // --pipeline-windows 2 (the forcing graphs): the chain shares its card with stage 1's windows and the next launch
     // on stage 0 waits for it, so its stream gets the highest priority there (STRATA_MTP_PRIORITY=0: the default)
     bool prio = false;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    // --batch-mtp's slot drafters run on the solo drafter's stream.  ROCm maps streams onto a few hardware queues; with
+    // one stream per slot the prompt path shared or oversubscribed them and read long prompts up to 14% slower even
+    // with a single request (RX 9070, 129K tokens: 5,130 -> 4,400 tok/s).  The serial batch windows draft one slot
+    // after the other, so nothing is lost.  STRATA_MTP_SLOT_STREAMS=1: a stream per slot, as before.
+    static const bool slot_streams = [] { const char* v = std::getenv("STRATA_MTP_SLOT_STREAMS"); return v != nullptr && v[0] == '1'; }();
+    if (shared != nullptr && shared->cs_ != nullptr && shared->device_ == device_ && !force_on_ && !slot_streams) {
+        cs_ = shared->cs_;
+        owns_cs_ = false;
+    }
+    if (owns_cs_)
+#endif
+    {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)   // (HIP, Metal: the default priority)
     static const bool hi_prio = [] { const char* v = std::getenv("STRATA_MTP_PRIORITY"); return v == nullptr || std::atoi(v) != 0; }();
     int prio_lo = 0, prio_hi = 0;
@@ -645,6 +658,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     }
 #endif
     if (!prio && cudaStreamCreateWithFlags(&cs_, cudaStreamNonBlocking) != cudaSuccess) { err = "mtp: stream"; return false; }
+    }
 #if !defined(STRATA_USE_HIP)
     if (cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking) != cudaSuccess ||
         cudaEventCreateWithFlags(&sh_fork_, cudaEventDisableTiming) != cudaSuccess ||

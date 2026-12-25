@@ -777,7 +777,22 @@ int64_t g_ring_small_max = 0;
 // 1,512 / 1,605, 32K 2,485 / 2,660 (both chunk 8192), 128K with KV streaming 2,346 / 2,392 (the chunk falls from
 // 8192 to 6144, but more experts stay resident).  A native pack likewise when the native kernels (moe_fused_iq.hpp)
 // take any of its layers: IQ2_XS, 4K / 32K, their first version at 384 slots -3% / -6% against MMQ, at 512 +8% / 0%.
+// STRATA_PREFILL_LAYER_MAJOR=1 with STRATA_LM_HIP=1 on an AMD build: long prompts run the layer-major walk.  It needs the whole MoE buffers, not the
+// fused layout's smaller ones, and takes the fused kernels in them (lm_fused_layer), as the small-card path does.
+inline bool lm_hip_walk() {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+    static const bool on = [] {
+        const char* a = std::getenv("STRATA_PREFILL_LAYER_MAJOR");
+        const char* b = std::getenv("STRATA_LM_HIP");
+        return a != nullptr && a[0] == '1' && b != nullptr && b[0] == '1';
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
 inline bool fused_ring() {
+    if (lm_hip_walk()) return false;
     if (const int ov = strata::prefill::pf_fused_override().load(std::memory_order_relaxed); ov == 0 || ov == strata::prefill::kPfFusedKernelsOnly)
         return false;   // the small-card prompt path decided on MMQ's layout
     if (core::peer_portable()) return false;   // multi-GPU: --peer-device keeps the MMQ path and its buffer sizes
@@ -8548,8 +8563,13 @@ int64_t lm_table_ints(int64_t rows, int64_t G) { return 5 * rows + 3 * lm_entrie
 // (the HIP walk is opt-in and not measured with it); not with STRATA_PF_GROUP_SCRATCH's one-group GU / H.
 bool lm_fused_layer(int64_t l, bool group_scratch) {
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
-    (void) l; (void) group_scratch;
-    return false;
+    // AMD: every native layer the fused kernels cover here.  The walk itself is opt-in (STRATA_LM_HIP=1); STRATA_LM_HIP_FUSED=0 keeps its FP16 path.
+    static const bool on = [] { const char* v = std::getenv("STRATA_LM_HIP_FUSED"); return v == nullptr || v[0] != '0'; }();
+    const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
+    if (!on || !lm_hip_walk() || group_scratch || !lay.native || l < 0 || l >= (int64_t) lay.fmt.size()) return false;
+    const auto& f = lay.fmt[(size_t) l];
+    if (f.had_gu || f.had_d || f.tail_off) return false;
+    return fused::native_supported(f.gu_type, f.d_type);
 #else
     const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
     const MmqPlan& mp = mmq_plan();
@@ -8662,6 +8682,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     const int64_t G = m.group_cap > 0 ? std::min(m.T * K, m.group_cap) : m.T * K;
     bool fz = false;   // a layer's groups run on the fused kernels: the super-chunk's int8 rows (LmBufs::xa)
     for (int64_t l = 0; l < g.n_layers && !fz; ++l) fz = lm_fused_layer(l, m.group_cap > 0);
+    if (fz && (!m.H || !m.GU || !m.Dm)) { why = "the fused kernels' buffers are missing"; return 0; }
     const auto dev_bytes = [&](int64_t s, bool r_dev) {
         const uint64_t per = (uint64_t) (2 * N + HC + 2 * K) * 4 + (uint64_t) N * 2 + (r_dev ? (uint64_t) D * 4 : 0);
         return (uint64_t) s * per + (uint64_t) lm_table_ints(s * K, G) * 4 + 4096 +

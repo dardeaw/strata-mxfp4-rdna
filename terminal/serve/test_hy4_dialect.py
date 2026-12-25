@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 
 from serve import frontend, hy4_dialect as D, hy4_kind, toolformat  # noqa: E402
+from serve.frontend import _converted_parser_cls   # the fork wraps every parser class (sc2tw)
 from serve.frontend import ChatTemplate, Hy4OutputParser, OutputParser, parser_for_template  # noqa: E402
 
 TEMPLATE = ROOT / "tests" / "data" / "hy4" / "chat_template.jinja"
@@ -106,8 +107,8 @@ class Parse(unittest.TestCase):
         self.assertEqual("".join(e.text for e in evs if e.kind == "reasoning"), "check the tool")
 
     def test_the_parser_is_picked_by_the_template(self):
-        self.assertIs(parser_for_template(TEMPLATE.read_text(encoding="utf-8")), Hy4OutputParser)
-        self.assertIs(parser_for_template(QWEN_TEMPLATE.read_text(encoding="utf-8")), OutputParser)
+        self.assertIs(parser_for_template(TEMPLATE.read_text(encoding="utf-8")), _converted_parser_cls(Hy4OutputParser))
+        self.assertIs(parser_for_template(QWEN_TEMPLATE.read_text(encoding="utf-8")), _converted_parser_cls(OutputParser))
         self.assertEqual(toolformat.tool_format(TEMPLATE.read_text(encoding="utf-8")), "hy4")
 
 

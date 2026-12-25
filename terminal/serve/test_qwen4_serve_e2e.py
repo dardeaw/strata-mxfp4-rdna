@@ -209,13 +209,16 @@ class Serve(unittest.TestCase):
 
     def test_the_gen_line_keys(self):
         h = self.run_harness(scripts=("</think>ok<|im_end|>", "</think>ok<|im_end|>"))
-        ask(h, "hello", reasoning_effort="off")                       # non-thinking: the model card's 0.7 / 0.8 / 20 and presence 1.5
+        ask(h, "hello", reasoning_effort="off")                       # off is low: the thinking defaults, no presence penalty
         keys, _ = h.gens()[-1]
         words = {k.split("=")[0]: k.split("=")[1] for k in keys}
-        self.assertEqual(words.get("temperature"), "0.7")
+        self.assertEqual(words.get("temperature"), "1.0")
         self.assertEqual(words.get("top_p"), "0.95")
         self.assertEqual(words.get("top_k"), "20")
-        self.assertEqual(words.get("penalty_present"), "1.5")           # the presence penalty passes
+        self.assertNotIn("penalty_present", words)
+        ask(h, "hello", presence_penalty=1.5)                          # the presence penalty passes
+        words = {k.split("=")[0]: k.split("=")[1] for k in h.gens()[-1][0]}
+        self.assertEqual(words.get("penalty_present"), "1.5")
         self.assertEqual(words.get("penalty_last_n"), "64")
         ask(h, "hello", min_p=0.05, top_k=500, seed=7, reasoning_effort="high")
         keys, _ = h.gens()[-1]
@@ -231,15 +234,12 @@ class Serve(unittest.TestCase):
 
     def test_the_effort_levels_through_the_dialect(self):
         h = self.run_harness(scripts=("</think>ok<|im_end|>",))
-        # Client words -> template-rendered results (EFFORT map: xhigh->xhigh, medium->xhigh via high, low->low, off->off)
-        for client_word, template_level in (("xhigh", "xhigh"), ("medium", "xhigh"), ("low", "low"), ("off", "off")):
+        # Client words -> template-rendered results (EFFORT map: xhigh->xhigh, medium->xhigh via high, low->low, off->low: Qwen4 always thinks)
+        for client_word, template_level in (("xhigh", "xhigh"), ("medium", "xhigh"), ("low", "low"), ("off", "low"), ("none", "low")):
             ask(h, "hello", reasoning_effort=client_word)
             _, prompt = h.gens()[-1]
             self.assertIn(f"Reasoning effort is set to {template_level}.", prompt, client_word)
-            if template_level == "off":
-                self.assertTrue(prompt.rstrip().endswith("<think></think>"), prompt[-80:])
-            else:
-                self.assertTrue(prompt.endswith("<think>"), (client_word, prompt[-80:]))
+            self.assertTrue(prompt.endswith("<think>"), (client_word, prompt[-80:]))
         ask(h, "hello")                                                # nothing named: the template's own default (high)
         self.assertIn("Reasoning effort is set to high.", h.gens()[-1][1])
         ask(h, "hello", reasoning_effort="high")                      # high maps to xhigh in EFFORT
@@ -247,10 +247,10 @@ class Serve(unittest.TestCase):
 
     def test_a_config_effort_is_the_default_and_the_request_wins(self):
         h = self.run_harness(cfg_extra={"effort": "off", "thinking": "off", "reasoning_effort": "none"})
-        ask(h)
-        self.assertIn("Reasoning effort is set to off.", h.gens()[-1][1])
-        ask(h, reasoning_effort="low")
+        ask(h)                                                         # a start with thinking off runs at low
         self.assertIn("Reasoning effort is set to low.", h.gens()[-1][1])
+        ask(h, reasoning_effort="xhigh")
+        self.assertIn("Reasoning effort is set to xhigh.", h.gens()[-1][1])
 
     def test_logprobs_and_logit_bias_are_refused_before_anything_is_sent(self):
         h = self.run_harness()
@@ -286,10 +286,10 @@ class Serve(unittest.TestCase):
         p.write_bytes(b"x")
         return str(p)
 
-    def test_loop_on_starts_with_the_two_flags_and_a_thinking_off_request_runs_the_stock_pass(self):
+    def test_loop_on_starts_with_the_two_flags_and_a_thinking_off_request_thinks_through_the_loop(self):
         h = self.run_harness(scripts=("</think>ok<|im_end|>",), cfg_extra={"qwen4_loop": self.loop_file()})
-        ask(h, "hello", reasoning_effort="off")                        # the Loop file bypasses the loop with Effort Off: the server sends loop_passes=1 (loop_direct_t1 by default for a .strata Loop)
-        self.assertIn("loop_passes=1", h.gens()[-1][0])
+        ask(h, "hello", reasoning_effort="off")                        # off is low: a thinking request, so no loop_passes=1
+        self.assertFalse([k for k in h.gens()[-1][0] if k.startswith("loop")], h.gens()[-1][0])
         ask(h, "hello", reasoning_effort="high")                       # thinking: the engine's own Loop (no key)
         self.assertFalse([k for k in h.gens()[-1][0] if k.startswith("loop")], h.gens()[-1][0])
         ask(h, "hello", reasoning_effort="high", loop_passes=2)        # an explicit request value (the loaded passes) is validated against the engine's INFO and sent

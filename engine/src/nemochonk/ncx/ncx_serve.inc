@@ -53,7 +53,7 @@ static void ncx_ckpt_save(Engine& e, NcxCkpt& c) {
 
 static void ncx_ckpt_restore(Engine& e, const NcxCkpt& c) {
     size_t off = 0;
-    if (e.kv_res_cap > 0 && (int)c.toks.size() > e.kv_res_cap) {
+    if (e.kv_res_cap > 0 && (int)c.toks.size() > std::max(e.kv_cap_now, e.kv_res_cap)) {
         for (auto& l : e.L) {
             if (l.mixer != 2) continue;
             l.dsa.kv_spilled = true;
@@ -327,7 +327,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         const int ppc = has_img ? tmax : e.pp_begin(n - o, tmax);  // sp-pp-pool: keep big prefill chunks even with DMTP5 live (mtp_kv_only sliced to tmax below)
         while (o < n) {
             int T = std::min(ppc, n - o);
-            const int to4k = 4096 - (o % 4096);
+            const int align = ppc > 4096 ? 32768 : 4096;  // a super chunk stops only at the mid-prefill checkpoints
+            const int to4k = align - (o % align);
             if (to4k < T) T = to4k;
             if (ppc > tmax && T <= 8 && o + T < n) T = std::min(n - o, 9);  // never a decode-sized chunk in the middle of a borrowed prefill (it would end the borrow)
             e.forward(ids.data() + o, T);
@@ -407,7 +408,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             S.set_prediction(pred);
             S.begin(ids, next);
             const bool cpu_prev = e.cpu_experts_on;
-            e.cpu_experts_on = false;
+            static const bool spec_cpu = std::getenv("NCX_SPEC_CPU") && std::atoi(std::getenv("NCX_SPEC_CPU")) != 0;
+            e.cpu_experts_on = cpu_prev && spec_cpu;
             std::vector<int> emitted;
             int y = next;
             std::printf("T %d\n", y);
