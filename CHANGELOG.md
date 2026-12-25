@@ -1,5 +1,41 @@
 # Changelog
 
+## v0.8.3 — Joint Draft Planner (`STRATA_JOINT_PLAN=1`) & C1-C4 Benchmarks — 2026-12-26
+
+Release [`v0.8.3`](https://github.com/dardeaw/strata-mxfp4-rdna/releases/tag/v0.8.3).
+Source: `main` on top of v0.8.2. All numbers: RX 9070 16 GB (`gfx1201`).
+
+### Speculative Decoding (`generate.cpp`)
+- **Opt-in cost-model joint draft planner (`STRATA_JOINT_PLAN=1`)** for
+  concurrent `batch_df2` verification windows, ported from MBufo Inkling
+  `v1.6.0`'s `PlanJointDrafts`:
+  - Allocates spare verify rows greedily across active lanes to maximize
+    expected tokens per millisecond using `ExpectedAccept(confidence)` and a
+    configurable linear cost model (`STRATA_JOINT_PASS_BASE`,
+    `STRATA_JOINT_PASS_SLOPE`, `STRATA_JOINT_DRAFT_BASE`,
+    `STRATA_JOINT_DRAFT_SLOPE`).
+  - Tracks a per-slot EMA of the confidence chain (`STRATA_JOINT_EMA`, default
+    `0.7`) and applies exponential-backoff probe throttling (`4 -> 32` windows)
+    for lanes that repeatedly receive zero draft rows.
+  - Default remains off (`STRATA_JOINT_PLAN=0`), preserving existing behavior.
+  - RX 9070, Qwen4-35B-A3B DFlash2 (`--batch 4`, temp 0, even split vs
+    `STRATA_JOINT_PLAN=1`): draft `emit` time dropped `6.86 -> 2.06 ms/window`
+    (`-70%`), total window time `34.14 -> 25.74 ms` (`-24.6%`), C1 acceptance
+    `37.6% -> 50.5%`, C1 `110.7 -> 119.3 tok/s`, C2 `149.4 -> 152.7 tok/s`,
+    C4 `170.4 -> 171.0 tok/s` (peak `181.0`).
+
+### Concurrent Benchmarks (C1-C4, 4 distinct coding prompts, 384 tok, temp 0, mean of 3, wall incl. prefill)
+- **Qwen4-35B-A3B MTP (`--batch 4`)**: C1 `126.7`, C2 `176.7`, C3 `199.6`,
+  C4 `207.6 tok/s` (slowest stream: `126.7 / 88.3 / 66.5 / 51.9`).
+- **Flash-Next 125B MTP (`--batch 4`, 32K KV, mmap, adaptive tier)**: C1
+  `43.8`, C2 `58.3`, C3 `66.0`, C4 `64.0 tok/s` (`77.9%` MTP acceptance,
+  `51.5%` VRAM hit rate, zero OOM).
+- **NemoChonk `ncx` joint DMTP-5 (`feat/ncx-mux-joint-mtp` branch)**: kept on
+  a separate branch rather than overwriting `v0.8.2`'s own `ncx_mux.inc`
+  multi-request MTP implementation. Measured on RX 9070 with `perf.conf` +
+  `--dmtp5`: C1 `79.8`, C2 `102.5`, C3 `102.0`, C4 `104.7 tok/s` (same coding
+  prompts, 384 tok, mean of 3).
+
 ## v0.8.2 — Mistral 5 Nano: MTP at Any Temperature and with Several Requests — 2026-12-25
 
 Release [`v0.8.2`](https://github.com/dardeaw/strata-mxfp4-rdna/releases/tag/v0.8.2).

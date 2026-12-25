@@ -17639,6 +17639,10 @@ int main(int argc, char** argv) {
             std::array<int32_t, strata::kernels::kVerifyNarrowT> draft{}; ///< the slot's next MTP proposal
             bool draft_ready = false;
             std::array<float, strata::kernels::kVerifyNarrowT> dprob{};   ///< DFlash2 slot drafts: the selector's probability of each draft
+            // STRATA_JOINT_PLAN=1 (MBufo Inkling v1.6.0 cost-model planner): per-slot EMA of confidence chain + adaptive probe stride
+            std::array<double, strata::kernels::kVerifyNarrowT> joint_chain{0.7, 0.5, 0.35, 0.25, 0.17, 0.12, 0.08, 0.05};
+            int joint_probe_every = 4;
+            int joint_skip_streak = 0;
             int n_drafts = 1;              ///< STRATA_PIPED_MTP: how many of `draft` its next window checks
             // STRATA_PIPED_LOOKUP: the lookup's proposal at position lk_at (asked once a position: lk_n tokens behind a
             // match of lk_m), and the drafts its window in flight carries (w_n of them; w_lk: the lookup's, else the
@@ -18052,11 +18056,120 @@ int main(int argc, char** argv) {
                 return v != nullptr && v[0] != '\0' ? std::max(1, std::atoi(v)) : 8;
             }();
             static long skip_win_with_skip = 0, skip_win_total = 0, skip_slots = 0, skip_slot_total = 0;
+            static const bool joint_plan = [] {
+                const char* v = std::getenv("STRATA_JOINT_PLAN");
+                return v != nullptr && v[0] != '\0' && v[0] != '0';
+            }();
+            static const double jp_pass_base = [] {
+                const char* v = std::getenv("STRATA_JOINT_PASS_BASE");
+                return v != nullptr && v[0] != '\0' ? std::atof(v) : 14.0;
+            }();
+            static const double jp_pass_slope = [] {
+                const char* v = std::getenv("STRATA_JOINT_PASS_SLOPE");
+                return v != nullptr && v[0] != '\0' ? std::atof(v) : 1.8;
+            }();
+            static const double jp_draft_base = [] {
+                const char* v = std::getenv("STRATA_JOINT_DRAFT_BASE");
+                return v != nullptr && v[0] != '\0' ? std::atof(v) : 2.5;
+            }();
+            static const double jp_draft_slope = [] {
+                const char* v = std::getenv("STRATA_JOINT_DRAFT_SLOPE");
+                return v != nullptr && v[0] != '\0' ? std::atof(v) : 1.2;
+            }();
+            static const double jp_ema = [] {
+                const char* v = std::getenv("STRATA_JOINT_EMA");
+                return v != nullptr && v[0] != '\0' ? std::atof(v) : 0.7;
+            }();
+            auto jp_expected_accept = [](float confidence) -> double {
+                const double c = confidence;
+                if (c >= 0.99) return 0.92;
+                if (c >= 0.90) return 0.79;
+                return c < 0.20 ? 0.10 : 0.20 + 0.40 * c;
+            };
+            auto jp_pass_ms = [&](std::size_t rows) -> double {
+                return jp_pass_base + jp_pass_slope * (double) rows;
+            };
+            auto jp_draft_ms = [&](std::size_t lanes) -> double {
+                return lanes == 0 ? 0.0 : jp_draft_base + jp_draft_slope * (double) lanes;
+            };
             if (batch_df2) {
                 int act_ids[64] = {}, nact = 0;
                 for (size_t b = 0; b < bs.size() && nact < (int) (sizeof act_ids / sizeof act_ids[0]); ++b)
                     if (bs[b].active) act_ids[nact++] = (int) b;
                 const int spare = std::max(0, win_cap - nact);
+                if (joint_plan && nact > 0) {
+                    // MBufo Inkling v1.6.0 PlanJointDrafts: greedy expected-tokens/ms allocation across active lanes.
+                    static constexpr int kJPMax = strata::kernels::kVerifyNarrowT;
+                    int limits[64] = {};
+                    double chains[64][kJPMax] = {};
+                    std::size_t drafted = 0;
+                    for (int k = 0; k < nact; ++k) {
+                        BSlot& q = bs[(size_t) act_ids[k]];
+                        int lim = std::min(spare, (int) strata::core::Dflash2Drafter::kDrafts);
+                        lim = std::min<int>(lim, (int) std::max<int64_t>(0, strata::core::slot_cap(q.max_new, q.hold) - q.produced - 1));
+                        lim = std::min<int>(lim, (int) std::max<int64_t>(0, (int64_t) o.max_context - q.p - 2));
+                        lim = std::min(lim, df2_cap);
+                        lim = std::min(lim, kJPMax);
+                        if (q.draft_ready) {
+                            ++drafted;
+                            double ch = 1.0;
+                            for (int j = 0; j < kJPMax; ++j) {
+                                ch *= jp_expected_accept(q.dprob[(size_t) j]);
+                                chains[k][j] = ch;
+                                q.joint_chain[(size_t) j] = jp_ema * q.joint_chain[(size_t) j] + (1.0 - jp_ema) * ch;
+                            }
+                        } else {
+                            // Exponential-backoff probe throttle when a lane repeatedly gets 0 rows.
+                            if (q.joint_skip_streak > 0 && (q.joint_skip_streak % q.joint_probe_every) != 0) {
+                                lim = 0;
+                            }
+                            for (int j = 0; j < kJPMax; ++j) chains[k][j] = q.joint_chain[(size_t) j];
+                        }
+                        limits[k] = lim;
+                    }
+                    int len[64] = {}, best_len[64] = {};
+                    std::size_t rows = (std::size_t) nact;
+                    std::size_t drafting = 0;
+                    double tokens = (double) nact;
+                    double best_rate = tokens / (jp_pass_ms(rows) + jp_draft_ms(drafted));
+                    while ((int) rows < win_cap) {
+                        int pick = nact;
+                        double gain = 0.0;
+                        for (int k = 0; k < nact; ++k) {
+                            if (len[k] < limits[k] && chains[k][len[k]] > gain) {
+                                pick = k;
+                                gain = chains[k][len[k]];
+                            }
+                        }
+                        if (pick == nact) break;
+                        if (len[pick]++ == 0) ++drafting;
+                        ++rows;
+                        tokens += gain;
+                        const double rate = tokens / (jp_pass_ms(rows) + jp_draft_ms(drafted != 0 ? drafted : drafting));
+                        if (rate > best_rate) {
+                            best_rate = rate;
+                            for (int k = 0; k < nact; ++k) best_len[k] = len[k];
+                        }
+                    }
+                    for (int k = 0; k < nact; ++k) {
+                        const int b = act_ids[k];
+                        BSlot& q = bs[(size_t) b];
+                        if (b < (int) (sizeof df2_extra / sizeof df2_extra[0])) df2_extra[b] = best_len[k];
+                        if (best_len[k] > 0) {
+                            q.joint_probe_every = 4;
+                            q.joint_skip_streak = 0;
+                        } else {
+                            if (!q.draft_ready && limits[k] == 0) {
+                                df2_skip[b] = true;
+                                win_had_skip = true;
+                                ++skip_slots;
+                            } else if (limits[k] > 0) {
+                                q.joint_probe_every = std::min(q.joint_probe_every * 2, 32);
+                            }
+                            ++q.joint_skip_streak;
+                        }
+                    }
+                } else
                 for (int k = 0; k < nact && nact > 0; ++k) {
                     const BSlot& q = bs[(size_t) act_ids[k]];
                     if (adapt_skip && act_ids[k] < 64) {
@@ -18288,6 +18401,9 @@ int main(int argc, char** argv) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                         std::printf("BDONE %d %lld %s %.1f%s\n", b, (long long) sl.produced, fin, ms, strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
                         sl.active = false;
+                        sl.joint_chain = {0.7, 0.5, 0.35, 0.25, 0.17, 0.12, 0.08, 0.05};
+                        sl.joint_probe_every = 4;
+                        sl.joint_skip_streak = 0;
                         sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
                         break;
                     }
