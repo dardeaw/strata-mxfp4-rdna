@@ -173,7 +173,8 @@ void Engine::mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* 
     qlin(m.linear, m.pair, N, m.u0);
     if (slot_off) nc_add_bf16(m.u0, slot_off, m.u0, NH, st);
     nc_rmsnorm_bf16(m.u0, l.attn_norm, d_normed, N, H, EPS, st);
-    run_dsa(l.dsa, m.mpos, N);  // -> d_mixer
+    if (mtp_runs) { run_dsa_mux(l.dsa, 0, N, *mtp_runs); qlin(l.dsa.wo, d_dsa_o, N, d_mixer); }
+    else run_dsa(l.dsa, m.mpos, N);  // -> d_mixer
     nc_rmsnorm_bf16(m.u0, l.sc_norm, d_shortcut, N, H, EPS, st);
     nc_add_bf16(m.u0, d_mixer, m.u1, NH, st);
     nc_rmsnorm_bf16(m.u1, l.ffn_norm, d_ffn_in, N, H, EPS, st);

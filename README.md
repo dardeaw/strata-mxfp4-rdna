@@ -35,10 +35,10 @@ RX 9070 16 GB, 262K context, `v0.8.1`, in tok/s. The fastest model in each row i
 
 | Requests | Qwen4 35B | Mistral 5 Nano | Qwen3.8 Flash Next (32K context) |
 |---:|---:|---:|---:|
-| 1 | **176.1** | 65.2 | 66.1 |
-| 2 | **161.9** | 89.7 | 71.8 |
-| 3 | **181.1** | 103.1 | 81.6 |
-| 4 | **185.3** | 117.3 | 83.2 |
+| 1 | **176.1** | 76.0 | 66.1 |
+| 2 | **161.9** | 102.5 | 71.8 |
+| 3 | **181.1** | 114.8 | 81.6 |
+| 4 | **185.3** | 120.3 | 83.2 |
 
 ### Tool calls (8 tasks)
 
@@ -47,10 +47,10 @@ RX 9070 16 GB, 262K context, `v0.8.1`, in tok/s. The fastest model in each row i
 | Correct | 8/8 | 8/8 | 8/8 |
 | Speed | 127–198 | 68–102 | 61–92 |
 
-How it was measured: [`tools/bench_protocol.py`](tools/bench_protocol.py) with an empty K/V cache. Prompts and generation are the median of 3 runs, except Qwen3.8 Flash Next from 64K up (one run). Concurrent requests are the mean of 3 runs: coding prompts, 384 tokens per request, prompt time included. Tool calls ran once.
+How it was measured: [`tools/bench_protocol.py`](tools/bench_protocol.py) with an empty K/V cache. Prompts and generation are the median of 3 runs, except Qwen3.8 Flash Next from 64K up (one run). Concurrent requests are the mean of 3 runs (Mistral 5 Nano: 6): coding prompts, 384 tokens per request, prompt time included. Tool calls ran once.
 
 - **Qwen4 35B** always thinks, at least at `low`, so its generation speeds include thinking.
-- **Mistral 5 Nano** drafts tokens at any temperature, but not with several requests at once. Its long prompts got slower over three runs in a row (250K: 3,020 / 2,868 / 2,850); an older build does the same.
+- **Mistral 5 Nano** drafts tokens at any temperature, also with several requests at once. Its long prompts got slower over three runs in a row (250K: 3,020 / 2,868 / 2,850); an older build does the same.
 - **Qwen3.8 Flash Next** does not fit in 64 GB RAM, so some experts are read from the SSD. This slows short prompts, and prompts above 210K were not measured.
 
 ### Test system

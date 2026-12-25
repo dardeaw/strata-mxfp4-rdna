@@ -7,7 +7,13 @@
   drafted. A draft is accepted only when the token drawn from the model's own
   distribution is that draft, so the sampling is unchanged. RX 9070, one
   request, temperature 0.4: prose 62.1 -> 77.7 tok/s, Fibonacci 58.0 -> 73.4.
-  `NCX_SPEC_SAMPLED=0` turns it off. Several requests at once still do not draft.
+  `NCX_SPEC_SAMPLED=0` turns it off.
+- **MTP drafts with several requests at once.** Every running request has its
+  own drafter state; the drafts of all requests are made in one pass and checked
+  in the same step, as many as their measured cost allows (up to 8 rows a step).
+  RX 9070, coding prompts, all streams together, against the build before: 2
+  requests 91.0 -> 102.5 tok/s, 3: 106.8 -> 114.8, 4: 115.0 -> 120.3; one
+  request is unchanged. `NCX_SPEC_MUX=0` turns it off.
 - `DONE` and `/metrics` now report the MTP drafts offered and accepted.
 
 ## v0.8.1 — Faster Short Prompts for Flash Next, INT8 on RDNA3 — 2026-12-25

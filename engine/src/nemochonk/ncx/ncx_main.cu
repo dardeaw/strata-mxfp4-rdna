@@ -376,7 +376,8 @@ struct Engine {
     struct MuxRun { SeqState* s; int row, t; };
     const std::vector<MuxRun>* mux = nullptr;
     void run_gdp_mux(Layer& l, int T);
-    void run_dsa_mux(Layer& l, int T);
+    void run_dsa_mux(Dsa& d, size_t li, int T, const std::vector<MuxRun>& runs);
+    const std::vector<MuxRun>* mtp_runs = nullptr;  // mtp_forward: rows of several sequences, each on its own cells (d[0] of its state)
     int pp_begin(int n_tokens, int tmax);  // returns the chunk size the caller should use for a prefill of n_tokens rows (Tmax when the borrow is not possible / not useful)
     void pp_end();
     int* h_cpidx_pin = nullptr;     // pinned CPU-expert pair indices (a pageable cudaMemcpyAsync is synchronous on HIP)
@@ -2399,30 +2400,30 @@ void Engine::run_gdp_mux(Layer& l, int T) {
     for (const MuxRun& r : *mux) {
         const SeqG& q = r.s->g[li];
         const size_t o = (size_t)r.row;
+        const bool rec = record_hist && T <= HIST_SLOTS && r.t > 1 && g.ssm_hist != nullptr;  // the runs share the history: row r of the step is its slot r
         nc_gdp_conv1d_silu_qkv(d_gdp_q + o * DQ, d_gdp_qc + o * DQ, q.q, g.conv_w, DQ, d_gdp_k + o * DK, d_gdp_kc + o * DK, q.k, g.conv_w + (size_t)DQ * 4, DK, d_gdp_v + o * DV,
-                               d_gdp_vc + o * DV, q.v, g.conv_w + (size_t)(DQ + DK) * 4, DV, r.t, st, nullptr, nullptr, nullptr);
+                               d_gdp_vc + o * DV, q.v, g.conv_w + (size_t)(DQ + DK) * 4, DV, r.t, st, rec ? g.q_hist + o * DQ * 3 : nullptr,
+                               rec ? g.k_hist + o * DK * 3 : nullptr, rec ? g.v_hist + o * DV * 3 : nullptr);
         nc_gdp_recurrence(d_gdp_qc + o * DQ, d_gdp_kc + o * DK, d_gdp_vc + o * DV, d_gdp_decay + o * DD, d_gdp_beta + o * DB, g.A_log, g.dt_bias, q.ssm, d_gdp_o + o * DG, r.t,
-                          GDP_HEADS, GDP_QK, GDP_V, GDP_HH, -1e30f, st, nullptr, false, false);
+                          GDP_HEADS, GDP_QK, GDP_V, GDP_HH, -1e30f, st, rec ? g.ssm_hist + o * GDP_HEADS * GDP_V * GDP_QK : nullptr, false, false);
     }
     nc_gdp_o_norm_gated(d_gdp_o, d_gdp_gate, g.o_norm, d_gdp_onorm, T, GDP_HEADS, GDP_V, EPS, st);
 }
 
-void Engine::run_dsa_mux(Layer& l, int T) {
-    Dsa& d = l.dsa;
-    const size_t li = (size_t)(&l - L.data());
+void Engine::run_dsa_mux(Dsa& d, size_t li, int T, const std::vector<MuxRun>& runs) {
     qlin(d.wq, d_normed, T, d_dsa_q);
     nc_bf16_linear(cb, d_normed, d.wk, d_dsa_k, T, ATT_HD, H, st);
     nc_bf16_linear(cb, d_normed, d.wv, d_dsa_v, T, ATT_HD, H, st);
     nc_bf16_linear(cb, d_normed, d.idx_wk, d_idx_k, T, IDX_HD, H, st);
     nc_layernorm_bf16(d_idx_k, d.kn_w, d.kn_b, d_idx_kn, T, IDX_HD, DSA_EPS, st);
     bool any_sparse = false;
-    for (const MuxRun& r : *mux) any_sparse |= r.s->pos + r.t > DSA_TOPK;
+    for (const MuxRun& r : runs) any_sparse |= r.s->pos + r.t > DSA_TOPK;
     if (any_sparse) {
         nc_bf16_linear(cb, d_normed, d.idx_wp, d_idx_w, T, IDX_HEADS, H, st);
         nc_layernorm_bf16(d_normed, d.qn_w, d.qn_b, d_idx_qin, T, H, DSA_EPS, st);
         nc_bf16_linear(cb, d_idx_qin, d.idx_wq_b, d_idx_q, T, IDX_HEADS * IDX_HD, H, st);
     }
-    for (const MuxRun& r : *mux) {
+    for (const MuxRun& r : runs) {
         const SeqD& c = r.s->d[li];
         const size_t o = (size_t)r.row;
         const int p0 = r.s->pos;
@@ -2624,7 +2625,7 @@ void Engine::forward(const int* ids, int T) {
     auto mixer_body = [&](Layer& l) {
         if ((dbgp & 4) && l.mixer == 1) return;
         nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, T, H, R, EPS, st, false, nullptr);
-        if (mux) { if (l.mixer == 1) run_gdp_mux(l, T); else run_dsa_mux(l, T); }
+        if (mux) { if (l.mixer == 1) run_gdp_mux(l, T); else run_dsa_mux(l.dsa, (size_t)(&l - L.data()), T, *mux); }
         else if (l.mixer == 1) run_gdp(l, T, true);
         else run_dsa(l.dsa, pos, T, true);
         if (rd_wait) CK(cudaStreamWaitEvent(st, ev_rd, 0));  // the routed branch has finished reading the streams
