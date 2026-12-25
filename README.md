@@ -67,7 +67,7 @@ Concurrent decode (`--batch 4`, coding prompts, temp 0, 384 tokens per stream, m
 
 Beyond `--batch 4` requests queue.
 
-### Qwen3.8-Flash-Next-MXFP4 (`main`, after `v0.8.0`) — RX 9070 (16 GB, gfx1201)
+### Qwen3.8-Flash-Next-MXFP4 (`v0.8.1`) — RX 9070 (16 GB, gfx1201)
 
 Measured with [`tools/bench_protocol.py`](tools/bench_protocol.py) on AMD Radeon RX 9070 (16 GB, `gfx1201`, Nobara Linux), Core Ultra 7 265K, 62 GB RAM, 2026-12-25, `STRATA_GEOMETRY=flash_next`, running `Qwen3.8-Flash-Next-MXFP4-ngramQ8-NextN.gguf` + `--mtp` (`--kv q4_0 --kv-resident 32768`, `--spec 4 --spec-min-p 0.5`, `--adapt-every 8 --adapt-decay 0.85 --adapt-swaps 256 --adapt-async 1`, `--vram-reserve-mib 1536`) with these settings for a PC with 64 GB RAM:
 
@@ -80,7 +80,7 @@ STRATA_PREFILL_STREAM_MIN=8800
 
 The experts do not all fit in 64 GB RAM, so some are read from the SSD. `STRATA_UNBUFFERED_LOAD=1` keeps those reads out of the page cache: with cached reads Linux moves memory that the GPU is using, and the driver then stops the GPU, for up to 29 s in our runs. Prompts were measured up to 210K tokens: 250K does not fit this RAM. At least 1.6 GB of RAM stayed free in the whole run; with less than 62 GB or other programs open, use `--resident-budget-gib 48`.
 
-The K/V cells of the 262K context that a conversation has not reached yet hold more experts (up to 1.6 GiB). They make room as the conversation grows, so short prompts are faster and the context stays 262K. This is on by default on AMD cards; `STRATA_KV_RAM_SHARE=0` turns it off. It is not in the `v0.8.0` release.
+The K/V cells of the 262K context that a conversation has not reached yet hold more experts (up to 1.6 GiB). They make room as the conversation grows, so short prompts are faster and the context stays 262K. This is on by default on AMD cards; `STRATA_KV_RAM_SHARE=0` turns it off. New in `v0.8.1`.
 
 #### Prefill Ladder (`--parallel 1`, `--max-context 262144`, unique prompts after a warm-up prompt, `max_tokens=1`, 2K-32K median of 3 runs)
 
