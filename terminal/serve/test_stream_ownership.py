@@ -157,7 +157,7 @@ class ReplicaOwnership(FakeEngines, unittest.TestCase):
     request's whole native exchange (STOP, DONE), and the DONE statistics must belong to the request that read them."""
 
     def setUp(self):
-        self.engines = self.make_engines(2)
+        self.engines = self.make_engines(2, step=0.001)      # hundreds of whole replies one after another; the pace only sets how long a reply takes
         self.rep = ReplicaEngine(self.engines)
         self.rep.heal = lambda: None
         self.engines[1].ended = True          # only replica 0 is alive: every request goes to it

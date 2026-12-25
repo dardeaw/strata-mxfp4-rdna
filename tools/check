@@ -351,6 +351,35 @@ def step_pytest(name, targets, extra=(), need_node=False, cwd=None):
                     worst_rc = 1
             return finish(r, worst_rc, False, last_log)
 
+        if name == "snapshot" and not ctx.shard:
+            # The suite spends its time starting Node and Python processes, one at a time; GitHub's Windows runner no longer finishes it in 1800 s.
+            # One pytest process per test file, up to four at once: every test still runs, in worlds of its own (each test makes its own folders).
+            from concurrent.futures import ThreadPoolExecutor
+            files = sorted({f for p in paths for f in (glob.glob(os.path.join(p, "**", "test_*.py"), recursive=True) if os.path.isdir(p) else [p])})
+            t0 = time.time()
+
+            def one(i):
+                left = max(30, ctx.timeout(name) - (time.time() - t0))
+                xml = ctx.scratch.path("snapshot-%d.xml" % i)
+                cl = ctx.scratch.path("snapshot-%d.log" % i)
+                cmd = [sys.executable, "-u", "-X", "faulthandler", "-m", "pytest", "-q", "-p", "no:cacheprovider", "-o", "junit_family=xunit2",
+                       "--junitxml=" + xml, "--maxfail=1000000", "--durations=25", "--durations-min=2", *extra, files[i]]
+                rc, _ = run_cmd(cmd, cwd or ROOT, ctx.scratch.env(), left, cl)
+                return rc, xml, cl
+
+            with ThreadPoolExecutor(max(1, min(4, os.cpu_count() or 1))) as pool:
+                done = list(pool.map(one, range(len(files))))
+            r.seconds = time.time() - t0
+            worst, last_log = 0, done[-1][2] if done else ctx.scratch.path("snapshot.log")
+            for f, (rc, xml, cl) in zip(files, done):
+                before = r.failed
+                ok = parse_junit(xml, r)
+                if rc is None or (not ok and rc != 5):
+                    r.failures.append("%s: %s" % (os.path.basename(f), "timed out" if rc is None else "no result file (exit %s)" % rc))
+                if rc not in (0, 5) or r.failed > before:
+                    worst, last_log = 1, cl
+            return finish(r, worst, False, last_log)
+
         junit = ctx.scratch.path(name + ".xml")
         log = ctx.scratch.path(name + ".log")
         rc, ok = run_once(junit, log, paths)

@@ -10392,7 +10392,7 @@ def feed_models_setup(feed: str | None = None, fetch: bool = True) -> None:
 
 def own_path_contexts() -> list:
     """The context sizes the own-path menu offers: up to the model's trained 262,144 (no rope scaling on this path yet)."""
-    return [c for c in CONTEXTS if c <= 1048576]
+    return [c for c in CONTEXTS if c <= 262144]
 
 
 def own_path_context(fam: dict, vram_gb: float, model: str | None = None) -> int:

@@ -4183,7 +4183,19 @@ bool FileExpertSource::pin_cache_complement(
                 if (stage_lend_reserve >= budget_bytes) break;
             }
         }
-        const uint64_t comp_cap = budget_bytes - stage_lend_reserve;
+        // One card, the same trade: STRATA_LEND_RESERVE=1..100 keeps that percent of the lend region in RAM (highest slot first) before the coldest
+        // experts of the complement.  Every prompt chunk misses the same bytes either way; what goes is the refill of the lent slots from the drive after
+        // the prompt.
+        uint64_t lend_reserve = 0;
+        if (lend_from_slot >= 0 && lend_from_slot < n_slots && additional_gpu_pairs.empty()) {
+            const char* e = std::getenv("STRATA_LEND_RESERVE");
+            const int pct = e != nullptr ? std::clamp(std::atoi(e), 0, 100) : 0;
+            const int64_t from = n_slots - ((n_slots - lend_from_slot) * pct + 99) / 100;
+            for (size_t i = 0; i < primary_gpu_pairs.size(); ++i)
+                if (pair_slot[i] >= from && pair_slot[i] < n_slots) lend_reserve += layer_blob_bytes_[(size_t) primary_gpu_pairs[i].first];
+            lend_reserve = std::min(lend_reserve, budget_bytes - stage_lend_reserve);
+        }
+        const uint64_t comp_cap = budget_bytes - stage_lend_reserve - lend_reserve;
         uint64_t at = 0;
         int64_t held = 0;
         if (rank != nullptr)

@@ -80,10 +80,11 @@ Caps probe() {
         c.avx512_vnni = c.avx512 && ((ecx >> 11) & 1);
         cpuid(7, 1, r);
         c.avx_vnni = c.avx2 && ((r[0] >> 4) & 1);
+        c.avx_vnni_int8 = c.avx_vnni && ((r[3] >> 4) & 1);
     }
     const int cap = isa_cap();
     if (cap < 3) c.avx512 = c.avx512_vnni = false;
-    if (cap < 2) c.avx2 = c.avx_vnni = c.bmi2 = false;
+    if (cap < 2) c.avx2 = c.avx_vnni = c.avx_vnni_int8 = c.bmi2 = false;
     if (cap < 1) c.avx = false;
 #elif defined(STRATA_QUANT_ARM64)
     c.neon = true;

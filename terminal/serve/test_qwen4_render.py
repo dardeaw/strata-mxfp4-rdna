@@ -60,32 +60,31 @@ class Levels(Qwen4Family):
         self.assertEqual(self.request("xhigh"), GOLDEN["effort_xhigh"]["string"])
         self.assertEqual(self.request("low"), GOLDEN["effort_low"]["string"])
         self.assertEqual(self.request("high"), GOLDEN["effort_xhigh"]["string"])             # high maps to xhigh
-        self.assertEqual(self.request("off"), GOLDEN["effort_off"]["string"])
-        self.assertTrue(self.request("off").endswith("<think></think>"))               # off: the tail closes the thinking
-        for level in ("xhigh", "low", "high"):
+        self.assertEqual(self.request("off"), GOLDEN["effort_low"]["string"])               # Qwen4 always thinks: off runs at low
+        for level in ("xhigh", "low", "high", "off"):
             self.assertTrue(self.request(level).endswith("<think>"), level)            # on: the tail opens it
 
     def test_the_words_clients_use_map_to_the_four_levels(self):
-        for word, want in (("none", "off"), ("minimal", "off"), ("disabled", "off"), ("medium", "xhigh"), ("high", "xhigh"), ("xhigh", "xhigh"), ("max", "xhigh"), ("maximum", "xhigh"), ("XHIGH", "xhigh"), ("LOW", "low")):
+        for word, want in (("none", "low"), ("minimal", "low"), ("disabled", "low"), ("medium", "xhigh"), ("high", "xhigh"), ("xhigh", "xhigh"), ("max", "xhigh"), ("maximum", "xhigh"), ("XHIGH", "xhigh"), ("LOW", "low")):
             self.assertIn(f"Reasoning effort is set to {want}.", self.request(word), word)
-        self.assertIn("Reasoning effort is set to off.", self.render(**FE.effort_kwargs(False)))
+        self.assertIn("Reasoning effort is set to low.", self.render(**FE.effort_kwargs(False)))
         with self.assertRaises(ValueError):
             FE.effort_kwargs("turbo")
 
     def test_a_kwargs_pair_that_would_raise_is_made_safe(self):
         self.assertEqual(self.render(reasoning_effort="medium"), GOLDEN["plain"]["string"])                  # medium would raise in the template
         self.assertIn("xhigh", self.render(reasoning_effort="max"))
-        off = self.render(enable_thinking=False, reasoning_effort="high")                                    # the pair conflicts: thinking off wins
-        self.assertEqual(off, GOLDEN["effort_off"]["string"])
-        self.assertEqual(self.render(enable_thinking=True, reasoning_effort="off"), GOLDEN["effort_off"]["string"])               # the word off is thinking off
-        self.assertEqual(self.render(reasoning_effort="off"), GOLDEN["effort_off"]["string"])
-        self.assertEqual(self.render(enable_thinking=False), GOLDEN["thinking_false"]["string"])
+        off = self.render(enable_thinking=False, reasoning_effort="high")                                    # the pair conflicts: thinking off wins, which is low
+        self.assertEqual(off, GOLDEN["effort_low"]["string"])
+        self.assertEqual(self.render(enable_thinking=True, reasoning_effort="off"), GOLDEN["effort_low"]["string"])
+        self.assertEqual(self.render(reasoning_effort="off"), GOLDEN["effort_low"]["string"])
+        self.assertEqual(self.render(enable_thinking=False), GOLDEN["effort_low"]["string"])
         self.assertEqual(self.render(enable_thinking=True), GOLDEN["thinking_true"]["string"])
 
-    def test_the_parser_starts_in_reasoning_only_when_the_prompt_ends_inside_think(self):
-        for kw, want in (({}, True), ({"reasoning_effort": "low"}, True), ({"reasoning_effort": "xhigh"}, True), ({"enable_thinking": False}, False),
-                         ({"reasoning_effort": "off"}, False), ({"reasoning_effort": "none"}, False), ({"reasoning_effort": "medium"}, True),
-                         ({"enable_thinking": True, "reasoning_effort": "off"}, False)):
+    def test_the_parser_always_starts_in_reasoning(self):
+        for kw, want in (({}, True), ({"reasoning_effort": "low"}, True), ({"reasoning_effort": "xhigh"}, True), ({"enable_thinking": False}, True),
+                         ({"reasoning_effort": "off"}, True), ({"reasoning_effort": "none"}, True), ({"reasoning_effort": "medium"}, True),
+                         ({"enable_thinking": True, "reasoning_effort": "off"}, True)):
             self.assertEqual(FE.thinking_enabled(kw), want, kw)
 
     def test_the_tools_and_history_cases_render_through_serve_too(self):
@@ -116,7 +115,7 @@ class ServiceHooks(Qwen4Family):
         self.assertEqual(svc.family, "qwen4")
         self.assertEqual(svc.render_prompt(USER, None, {"reasoning_effort": "xhigh"}), GOLDEN["effort_xhigh"]["string"])
         self.assertEqual(svc.render_prompt(USER, None, {"reasoning_effort": "medium"}), GOLDEN["plain"]["string"])
-        self.assertEqual(svc.render_prompt(USER, None, {"enable_thinking": False}), GOLDEN["effort_off"]["string"])
+        self.assertEqual(svc.render_prompt(USER, None, {"enable_thinking": False}), GOLDEN["effort_low"]["string"])
         self.assertEqual(svc.render_prompt(USER, None, {}), GOLDEN["plain"]["string"])
 
     def test_the_stop_ids_are_im_end_and_endoftext(self):

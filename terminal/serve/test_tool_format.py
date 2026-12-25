@@ -18,6 +18,7 @@ import unittest
 from pathlib import Path
 
 from serve import toolformat
+from serve.frontend import _converted_parser_cls   # the fork wraps every parser class (sc2tw)
 from serve.frontend import ChatTemplate, JsonOutputParser, OutputParser, parser_for_template
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -94,7 +95,7 @@ class Detection(unittest.TestCase):
         # recorded from unsloth/Qwen3-0.6B-GGUF (Apache-2.0): the form this parser exists for
         src = (FIXTURES / "qwen3-0.6b.chat_template.jinja").read_text(encoding="utf-8")
         self.assertEqual(toolformat.tool_format(src), "json")
-        self.assertIs(parser_for_template(src), JsonOutputParser)
+        self.assertIs(parser_for_template(src), _converted_parser_cls(JsonOutputParser))
 
     def test_thinking_tags(self):
         t = toolformat.thinking_tags((ROOT / "serve" / "chat_template.jinja").read_text(encoding="utf-8"))
@@ -108,10 +109,10 @@ class Selection(unittest.TestCase):
         for src in [(ROOT / "serve" / "chat_template.jinja").read_text(encoding="utf-8"),
                     *(fixture_template(n) for n in ("fn_unsloth_ud_q4_k_xl", "fn_swift_iq3_s", "q36_ud_q4_k_xl", "ds41_ud_q8_k_xl")),
                     NO_TOOLS, ODD, "", None]:
-            self.assertIs(parser_for_template(src), OutputParser)
+            self.assertIs(parser_for_template(src), _converted_parser_cls(OutputParser))
 
     def test_json_template_gets_the_json_parser(self):
-        self.assertIs(parser_for_template(HERMES), JsonOutputParser)
+        self.assertIs(parser_for_template(HERMES), _converted_parser_cls(JsonOutputParser))
         self.assertTrue(issubclass(JsonOutputParser, OutputParser))
 
     def test_service_picks_by_template(self):
@@ -120,9 +121,9 @@ class Selection(unittest.TestCase):
             h = Path(d) / "hermes.jinja"
             h.write_text(HERMES, encoding="utf-8")
             tok = ByteTokenizer()
-            self.assertIs(Service(MockEngine(tok, "ok"), tok, ChatTemplate(h)).parser_cls, JsonOutputParser)
+            self.assertIs(Service(MockEngine(tok, "ok"), tok, ChatTemplate(h)).parser_cls, _converted_parser_cls(JsonOutputParser))
             shipped = ChatTemplate(ROOT / "serve" / "chat_template.jinja")
-            self.assertIs(Service(MockEngine(tok, "ok"), tok, shipped).parser_cls, OutputParser)
+            self.assertIs(Service(MockEngine(tok, "ok"), tok, shipped).parser_cls, _converted_parser_cls(OutputParser))
 
 
 class UnknownPreTokenizerAtStart(unittest.TestCase):

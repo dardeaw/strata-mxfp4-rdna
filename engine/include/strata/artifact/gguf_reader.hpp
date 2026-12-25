@@ -928,6 +928,18 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
         g.n_mtp_layers = n_mtp;
         g.n_layers -= n_mtp;
     }
+    // The same tail in a file for a shape without an in-file MTP block (jamesrogers' Qwen3.8-Flash-Next-MXFP4-ngramQ8-NextN:
+    // block_count 49 = 48 trunk + blk.48).  The engine drafts from --mtp and never reads that block, so it is left out where
+    // the trunk that remains is the compiled one; any other count is reported as before.
+    int64_t unread_tail = 0;
+    if constexpr (!kMtpTail) {
+        const MetaValue* v = f.get(p + "nextn_predict_layers");
+        if (v != nullptr && v->is_num() && v->type != MetaType::F32 && v->type != MetaType::F64 && v->type != MetaType::BOOL &&
+            (int64_t) v->u > 0 && g.n_layers - (int64_t) v->u == core::kCompiledGeometry.n_layers) {
+            unread_tail = (int64_t) v->u;
+            g.n_layers -= unread_tail;
+        }
+    }
 
     int64_t value_length = g.head_dim, ff_shexp = g.n_ff;
     if (!read_int("attention.value_length", value_length, false) ||
@@ -969,7 +981,7 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
         // One entry per trunk layer; a file with an in-file MTP tail may list the tail too (Qwen4-35B-A3B lists 41
         // for 40 trunk layers).  Only the trunk entries are checked - the tail is not a trunk layer.
         // Only where the compiled shape has an in-file MTP block (q4_lite); every other shape accepts exactly the one entry per layer it always did.
-        const uint64_t listed = kMtpTail ? (uint64_t) g.n_layers + (uint64_t) g.n_mtp_layers : (uint64_t) g.n_layers;
+        const uint64_t listed = (uint64_t) (g.n_layers + (kMtpTail ? g.n_mtp_layers : unread_tail));
         if (v->type != MetaType::ARRAY || (v->count != (uint64_t) g.n_layers && v->count != listed) ||
             v->items.size() != v->count)
             return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(g.n_layers) +

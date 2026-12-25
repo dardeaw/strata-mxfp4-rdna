@@ -40,6 +40,8 @@ struct MuxReq {
     long rid = 0;
     int slot = -1;
     std::vector<int> ids;
+    std::vector<int> key;        // ids for the prefix cache: a picture's placeholders are replaced by numbers of its content (>= VOCAB)
+    std::vector<uint64_t> img_id;
     int max_new = 0, top_k = 0;
     float temp = 0.f, top_p = 1.f, min_p = 0.005f;
     std::vector<int> pred;
@@ -90,6 +92,8 @@ struct Mux {
     const bool mtp_loaded, cpu_base;
     std::unique_ptr<Spec2> proto;
     std::string out;
+    struct Pic { std::vector<uint16_t> emb; size_t n = 0; uint64_t used = 0; };
+    std::map<uint64_t, Pic> pics;  // encoded pictures by content (a chat sends all of its pictures again every turn)
     size_t cell = 0, park_max = 0;
     int chunk_max = 4096;
     double share = 0.5, solo_since = 0;
@@ -228,8 +232,7 @@ struct Mux {
     // recurrent state of the active slot at e.pos (force: even where the prefix cache would not keep one)
     void add_ckpt(bool force = false) {
         MuxConv& c = S[(size_t)act].conv;
-        MuxReq* r = S[(size_t)act].req >= 0 ? &R.at(S[(size_t)act].req) : nullptr;
-        if (!force && (!prefix_cache || (r && !r->images.empty()) || e.pos < 16)) return;
+        if (!force && (!prefix_cache || e.pos < 16)) return;
         if (c.live.size() < (size_t)e.pos) return;
         for (auto& k : c.cks) if (k.toks.size() == (size_t)e.pos && ncx_lcp(k.toks, c.live, k.toks.size()) == k.toks.size()) { k.used = ++clock; return; }
         const int lim = act == 0 ? max_ck : std::min(max_ck, 3);
@@ -360,6 +363,7 @@ struct Mux {
         if (!r.images.empty() && !vis) { line(r, "ERR images_not_enabled (start with --vision PACK)"); return; }
         r.rng.seed(seed);
         r.t_arr = r.last_line = now_s();
+        r.key = r.ids;
         if (!r.images.empty()) r.ph = MuxReq::ENCODE;
         R.emplace(++seq, std::move(r));
     }
@@ -371,8 +375,19 @@ struct Mux {
             if (!r.enc.valid()) {
                 MuxReq* q = &r;  // (std::map: the address stays)
                 NcxVision* v = vis;
-                r.enc = std::async(vis->on_gpu() ? std::launch::deferred : std::launch::async, [q, v]() -> std::string {
+                const std::map<uint64_t, Pic>* have = &pics;  // (changed only when no encoding runs)
+                r.enc = std::async(vis->on_gpu() ? std::launch::deferred : std::launch::async, [q, v, have]() -> std::string {
                     for (auto& pth : q->images) {
+                        uint64_t id = 1469598103934665603ull;
+                        std::ifstream f(pth, std::ios::binary);
+                        for (std::istreambuf_iterator<char> it(f), end; it != end; ++it) id = (id ^ (uint8_t)*it) * 1099511628211ull;
+                        q->img_id.push_back(id);
+                        const auto hit = have->find(id);
+                        if (hit != have->end()) {
+                            q->img_counts.push_back(hit->second.n);
+                            q->img.insert(q->img.end(), hit->second.emb.begin(), hit->second.emb.end());
+                            continue;
+                        }
                         std::vector<float> chw;
                         int ih = 0, iw = 0, gh = 0, gw = 0;
                         std::string err;
@@ -400,6 +415,25 @@ struct Mux {
             if (err.empty() && n10 != total) err = "image_token_count " + std::to_string(n10) + " placeholders vs " + std::to_string(total) + " image tokens";
             if (err.empty() && (int)r.ids.size() >= e.max_ctx) err = "prompt_exceeds_ctx";
             if (!err.empty()) { line(r, "ERR %s", err.c_str()); R.erase(kv.first); return; }
+            r.key = r.ids;
+            size_t at = 0, off = 0;
+            for (size_t k = 0; k < r.img_counts.size(); ++k) {
+                uint64_t h = r.img_id[k];
+                for (size_t n = 0; n < r.img_counts[k]; ++at)
+                    if (r.key[at] == 10) { h = NgramLast::mix(h + n++); r.key[at] = VOCAB + (int)(h % (uint64_t)(0x7fffffff - VOCAB)); }
+                Pic& p = pics[r.img_id[k]];
+                const size_t sz = r.img_counts[k] * (size_t)H;
+                if (p.n == 0) { p.n = r.img_counts[k]; p.emb.assign(r.img.begin() + (long)off, r.img.begin() + (long)(off + sz)); }
+                p.used = ++clock;
+                off += sz;
+            }
+            for (size_t tot = 0;;) {  // at most 128 MiB of them
+                tot = 0;
+                auto v = pics.begin();
+                for (auto i = pics.begin(); i != pics.end(); ++i) { tot += i->second.emb.size() * 2; if (i->second.used < v->second.used) v = i; }
+                if (tot <= (size_t)128 << 20 || pics.size() < 2) break;
+                pics.erase(v);
+            }
             r.ph = MuxReq::WAIT;
             return;
         }
@@ -418,8 +452,7 @@ struct Mux {
         if (r.slot >= 0) {
             activate(r.slot);
             MuxSlot& s = S[(size_t)r.slot];
-            if (!r.images.empty()) { s.conv.live.clear(); s.conv.cks.clear(); }
-            else {
+            {
                 s.conv.live.resize(std::min(s.conv.live.size(), (size_t)e.pos));
                 prune(s.conv);
                 if (r.ph == MuxReq::DECODE) add_ckpt();
@@ -471,11 +504,11 @@ struct Mux {
         size_t len = 0;
         if (r.resumed) {
             for (size_t i = 0; i < parked.size(); ++i) if (parked[i].id == -id) pk = (int)i;
-        } else if (!img) {
-            if (S[0].req < 0 && (ck = best_ck(S[0].conv, r.ids)) >= 0) len = S[0].conv.cks[(size_t)ck].toks.size();
+        } else {
+            if (S[0].req < 0 && (ck = best_ck(S[0].conv, r.key)) >= 0) len = S[0].conv.cks[(size_t)ck].toks.size();
             for (size_t i = 0; i < parked.size(); ++i) {
                 if (parked[i].id < 0) continue;
-                const int k = best_ck(parked[i], r.ids);
+                const int k = best_ck(parked[i], r.key);
                 if (k >= 0 && parked[i].cks[(size_t)k].toks.size() > len) { pk = (int)i; ck = k; len = parked[i].cks[(size_t)k].toks.size(); }
             }
         }
@@ -491,7 +524,7 @@ struct Mux {
             if (nrun > 0 || pk >= 0) park(take_conv(false));  // others are active: this conversation will be back
             const bool had = pk >= 0;
             pk = -1;  // (the list changed)
-            if (had) for (size_t i = 0; i < parked.size(); ++i) if (r.resumed ? parked[i].id == -id : best_ck(parked[i], r.ids) >= 0 && parked[i].cks[(size_t)best_ck(parked[i], r.ids)].toks.size() == len) pk = (int)i;
+            if (had) for (size_t i = 0; i < parked.size(); ++i) if (r.resumed ? parked[i].id == -id : best_ck(parked[i], r.key) >= 0 && parked[i].cks[(size_t)best_ck(parked[i], r.key)].toks.size() == len) pk = (int)i;
         }
         const int want = (int)r.ids.size();
         MuxSlot& s = S[(size_t)slot];
@@ -505,7 +538,7 @@ struct Mux {
                 ck = -1;
                 for (size_t i = 0; i < s.conv.cks.size(); ++i) if (s.conv.cks[i].toks.size() == s.conv.live.size()) ck = (int)i;
                 if (ck < 0) { e.reset(); r.o = 0; }  // it had not read anything yet
-            } else ck = best_ck(s.conv, r.ids);
+            } else ck = best_ck(s.conv, r.key);
         } else if (!in_place) {
             s.conv = MuxConv();
             s.conv.id = ++conv_seq;
@@ -535,6 +568,7 @@ struct Mux {
             ncx_ckpt_restore(e, k);
             if (!r.resumed) {
                 r.o = r.reused = (int)k.toks.size();
+                for (int i = 0; i < r.o; ++i) r.img_next += r.key[(size_t)i] >= VOCAB;
                 s.conv.live.resize((size_t)r.reused);
                 prune(s.conv);
                 line(r, "RESUME %d", r.reused);
@@ -560,17 +594,21 @@ struct Mux {
         const double t = now_s();
         const uint64_t h0 = e.tier.hits, m0 = e.tier.misses;
         const int n = (int)r.ids.size();
-        const bool img = !r.images.empty(), alone = R.size() == 1;
+        const bool alone = R.size() == 1;
+        // only the pictures themselves need the small chunks: the text before, between and after them is read like any other
+        const bool img = r.key[(size_t)r.o] >= VOCAB;
+        int run = r.o + 1;
+        if (!r.images.empty()) while (run < n && (r.key[(size_t)run] >= VOCAB) == img) ++run; else run = n;
         // a prompt that ends in an empty [THINK][/THINK] (reasoning off): the history of the next turn has the prompt without it, so its state is kept from before the pair
         const int cut = n > 18 && r.ids[(size_t)n - 2] == 34 && r.ids[(size_t)n - 1] == 35 && r.o < n - 2 ? n - 2 : n;
-        const int left = std::min(cut - r.o, alone ? n : chunk_max);
+        const int left = std::min({cut - r.o, alone ? n : chunk_max, run - r.o});
         if (!room(id, left)) return;
         if (img) { e.img_emb.swap(r.img); e.img_count = e.img_emb.size() / H; e.img_next = r.img_next; e.img_active = true; }
         const int ppc = img ? tmax : e.pp_begin(left, tmax);
         int T = std::min(ppc, left);
         const int align = ppc > 4096 ? 32768 : 4096, to4k = align - (r.o % align);
         if (to4k < T) T = to4k;
-        if (ppc > tmax && T <= 8 && r.o + T < cut) T = std::min(cut - r.o, 9);
+        if (ppc > tmax && T <= 8 && T < left) T = std::min(left, 9);
         e.forward(r.ids.data() + r.o, T);
         if (r.mtp) {
             Engine::Mtp& mm = e.mtp;
@@ -579,7 +617,7 @@ struct Mux {
             CK(cudaMemcpyAsync(mm.h_prev, e.d_final_h + (size_t)(T - 1) * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
             r.have_prev = true;
         }
-        s.conv.live.insert(s.conv.live.end(), r.ids.begin() + r.o, r.ids.begin() + r.o + T);
+        s.conv.live.insert(s.conv.live.end(), r.key.begin() + r.o, r.key.begin() + r.o + T);
         r.o += T;
         if (img) { r.img_next = e.img_next; e.img_emb.swap(r.img); e.img_active = false; }
         if (r.o == n) e.logits(T - 1, 1);
