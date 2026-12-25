@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Mistral 5 Nano
+- **MTP drafts at any temperature.** Until now only requests at temperature 0
+  drafted. A draft is accepted only when the token drawn from the model's own
+  distribution is that draft, so the sampling is unchanged. RX 9070, one
+  request, temperature 0.4: prose 62.1 -> 77.7 tok/s, Fibonacci 58.0 -> 73.4.
+  `NCX_SPEC_SAMPLED=0` turns it off. Several requests at once still do not draft.
+- `DONE` and `/metrics` now report the MTP drafts offered and accepted.
+
 ## v0.8.1 — Faster Short Prompts for Flash Next, INT8 on RDNA3 — 2026-12-25
 
 Release [`v0.8.1`](https://github.com/dardeaw/strata-mxfp4-rdna/releases/tag/v0.8.1).

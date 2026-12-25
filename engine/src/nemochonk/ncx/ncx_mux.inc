@@ -441,13 +441,15 @@ struct Mux {
     void done(int id, const char* finish) {
         MuxReq& r = R.at(id);
         const double tg = r.tg0 > 0 ? (now_s() - r.tg0) * 1000.0 : 0.0;
-        unsigned long long pd = 0, pa = 0;
+        unsigned long long pd = 0, pa = 0, md = 0, ma = 0;
         if (r.spec) {
             pd = r.spec->st.drafted[0];
             pa = r.spec->st.accepted[0];
+            md = r.spec->st.drafted[2];
+            ma = r.spec->st.accepted[2];
             proto.reset(new Spec2(*r.spec));  // costs and acceptance estimates carry over
         }
-        line(r, "DONE %d %d %.2f %.2f %s 0 0 %d %llu %llu %llu %llu", r.gen, (int)r.ids.size(), r.pp_ms, tg, finish, r.reused, (unsigned long long)r.hits, (unsigned long long)r.looks, pd, pa);
+        line(r, "DONE %d %d %.2f %.2f %s %llu %llu %d %llu %llu %llu %llu", r.gen, (int)r.ids.size(), r.pp_ms, tg, finish, ma, md, r.reused, (unsigned long long)r.hits, (unsigned long long)r.looks, pd, pa);
         flush();
         if (r.slot >= 0) {
             activate(r.slot);
@@ -641,7 +643,7 @@ struct Mux {
             if (r.max_new == 0) { r.ph = MuxReq::PREFILL; done(id, "length"); return; }
             r.ph = MuxReq::DECODE;
             r.tg0 = now_s();
-            if (r.temp <= 0.f && g_serve_spec) {
+            if ((r.temp <= 0.f || spec_sampled()) && g_serve_spec) {
                 r.spec.reset(new Spec2(*proto));
                 r.spec->cfg.rho0 = e.acfg.spec_rho0;
                 r.spec->set_prediction(r.pred);
@@ -687,7 +689,9 @@ struct Mux {
             sp.cfg.use_mtp = r.mtp && e.acfg.spec_mtp;
             sp.cfg.max_t = std::max(1, std::min(e.acfg.spec_max_t, e.max_ctx - e.pos - 1));
             e.cpu_experts_on = cpu_base && spec_cpu;
+            if (r.temp > 0.f) sp.pick = [&r](const float* lg) { return mux_sample(lg, r.temp, r.top_p, r.min_p, r.top_k, r.rng); };
             const int y = r.next, n = spec2_cycle(sp, y, r.max_new - r.gen, em, stop);
+            sp.pick = nullptr;
             e.cpu_experts_on = cpu_base;
             c.live.push_back(y);
             for (int i = 0; i + 1 < n; ++i) c.live.push_back(em[(size_t)i]);
@@ -708,7 +712,7 @@ struct Mux {
             if (room(ids[i], 1)) ++i; else ids.erase(ids.begin() + (long)i);
         }
         if (ids.size() < 2) { if (!ids.empty()) decode_one(ids[0]); return; }
-        // the drafter's cells follow its (greedy) request, for when that is alone again
+        // the drafter's cells follow its request, for when that is alone again
         for (int id : ids) {
             MuxReq& r = R.at(id);
             if (!r.mtp) continue;

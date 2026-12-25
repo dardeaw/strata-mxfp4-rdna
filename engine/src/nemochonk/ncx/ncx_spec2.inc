@@ -15,7 +15,11 @@
 
 
 // GDP state history + rollback descriptors for verify windows (the same buffers load_dmtp makes), for runs without the DMTP-5 pack
-static int g_serve_spec = 0;  // `ncx serve`: speculative decode of greedy requests (--spec 0|1, default auto)
+static bool spec_sampled() {  // drafts for requests with a temperature too; NCX_SPEC_SAMPLED=0: greedy requests only
+    static const bool on = !(std::getenv("NCX_SPEC_SAMPLED") && std::atoi(std::getenv("NCX_SPEC_SAMPLED")) == 0);
+    return on;
+}
+static int g_serve_spec = 0;  // `ncx serve`: speculative decode (--spec 0|1, default auto)
 static void gdp_hist_setup(Engine& e) {
     Engine::Mtp& m = e.mtp;
     if (m.d_rb) return;
@@ -83,6 +87,10 @@ struct Spec2 {
     // history (prompt + committed tokens, the newest one is y_cur = not yet fed)
     std::vector<int> H;
     size_t gen_start = 0;
+    // sampled requests (temperature > 0): draws the token of one logits row with the request's own sampler; empty = greedy. A draft is accepted only
+    // when the token drawn from the target's distribution is that draft, and the first other token drawn is the bonus: every emitted token is a plain
+    // draw from the target, in order, with the same random numbers as plain decoding. Set for one cycle only (it refers to the running request).
+    std::function<int(const float*)> pick;
     // prediction
     std::vector<int> P;
     std::unordered_map<uint64_t, std::vector<int>> pidx;
@@ -417,13 +425,24 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     if (K == 0) {
         e.forward(vt.data(), 1);
         e.logits(0, 1);
-        am[0] = e.argmax_row0();
+        if (!S.pick) am[0] = e.argmax_row0();
     } else {
         e.record_hist = true;
         e.forward(vt.data(), K + 1);
         e.record_hist = false;
         e.logits(0, K + 1);
-        e.argmax_rows(K + 1, am);
+        if (!S.pick) e.argmax_rows(K + 1, am);
+    }
+    if (S.pick) {
+        static std::vector<float> rows;
+        rows.resize((size_t)(K + 1) * VOCAB);
+        CK(cudaMemcpyAsync(rows.data(), e.d_logits, (size_t)(K + 1) * VOCAB * 4, cudaMemcpyDeviceToHost, e.st));
+        CK(cudaStreamSynchronize(e.st));
+        for (int j = 0; j <= K; ++j) am[j] = -1;
+        for (int j = 0; j <= K; ++j) {  // rows after the first rejected draft follow a token that was not drawn
+            am[j] = S.pick(rows.data() + (size_t)j * VOCAB);
+            if (j < K && am[j] != chain[(size_t)j]) break;
+        }
     }
     int n_acc = 0;
     while (n_acc < K && am[n_acc] == chain[(size_t)n_acc]) ++n_acc;

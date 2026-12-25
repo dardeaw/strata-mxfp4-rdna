@@ -88,8 +88,16 @@ static size_t ncx_lcp(const std::vector<int>& a, const std::vector<int>& b, size
 // host sampler over the top candidates of one logits row (temperature, top_k, top_p, min_p)
 static int ncx_sample(const std::vector<float>& lg, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
     const int NC = 512;
-    std::vector<int> idx(lg.size());
-    for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int)i;
+    // only tokens within 30 temperatures of the best one (e^-30 of its probability) are sorted; all of them when fewer than NC are that close
+    const float cut = *std::max_element(lg.begin(), lg.end()) - 30.f * temp;
+    std::vector<int> idx;
+    idx.reserve(4096);
+    for (size_t i = 0; i < lg.size(); ++i) if (lg[i] >= cut) idx.push_back((int)i);
+    if (idx.size() < (size_t)NC) {
+        std::vector<int> all(lg.size());
+        for (size_t i = 0; i < all.size(); ++i) all[i] = (int)i;
+        idx.swap(all);
+    }
     std::partial_sort(idx.begin(), idx.begin() + NC, idx.end(), [&](int a, int b) { return lg[(size_t)a] > lg[(size_t)b]; });
     int n = NC;
     if (top_k > 0) n = std::min(n, top_k);
@@ -382,10 +390,10 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         int gen_cnt = 0;
         const char* finish = "length";
         const double tg0 = now_s();
-        unsigned long long pred_drafted = 0, pred_accepted = 0, look_drafted = 0, look_accepted = 0;
-        // Speculative decode (greedy only): drafts from the client's predicted output and from the history, verified in one window.
+        unsigned long long pred_drafted = 0, pred_accepted = 0, look_drafted = 0, look_accepted = 0, mtp_drafted = 0, mtp_accepted = 0;
+        // Speculative decode (any temperature, see Spec2::pick): drafts from the client's predicted output and from the history, verified in one window.
         // Lossless: the output is what plain decoding gives (row-invariant kernels; CPU experts are off while this runs).
-        if (temp <= 0.f && g_serve_spec) {
+        if ((temp <= 0.f || spec_sampled()) && g_serve_spec) {
             static Spec2* sp = nullptr;  // costs and acceptance estimates carry over from request to request
             if (!sp) sp = new Spec2(e);
             Spec2& S = *sp;
@@ -420,7 +428,9 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 if (stop_req()) { finish = "stopped"; break; }
                 S.cfg.max_t = std::max(1, std::min(e.acfg.spec_max_t, e.max_ctx - e.pos - 1));
                 bool stop = false;
+                if (temp > 0.f) S.pick = [&](const float* lg) { row.assign(lg, lg + VOCAB); return ncx_sample(row, temp, top_p, min_p, top_k, rng); };
                 const int n = spec2_cycle(S, y, max_new - gen_cnt, emitted, stop);
+                S.pick = nullptr;
                 live.push_back(y);  // y was fed
                 for (int i = 0; i + 1 < n; ++i) live.push_back(emitted[(size_t)i]);  // so were the accepted drafts; the last emitted token is not fed yet
                 for (int i = 0; i < n; ++i) { std::printf("T %d\n", emitted[(size_t)i]); ++gen_cnt; }
@@ -433,6 +443,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (std::getenv("NCX_SPEC_DEBUG")) std::fprintf(stderr, "[ncx] spec end: live %zu pos %d gen %d finish %s mpos %d\n", live.size(), e.pos, gen_cnt, finish, e.mtp.mpos);
             pred_drafted = S.st.drafted[0]; pred_accepted = S.st.accepted[0];
             look_drafted = S.st.drafted[1]; look_accepted = S.st.accepted[1];
+            mtp_drafted = S.st.drafted[2]; mtp_accepted = S.st.accepted[2];
             next = -1;
             if (gen_cnt >= max_new && std::strcmp(finish, "stop") != 0 && std::strcmp(finish, "stopped") != 0) finish = "length";
         }
@@ -452,7 +463,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         add_ckpt();  // end of generation (covers the prompt and every token fed back)
         // DONE ... <expert_hits> <expert_lookups> <pred_drafted> <pred_accepted>  (the two last fields: tokens proposed from the request's
         // `predict=` ids and how many of them the target accepted; history-lookup drafts are counted on stderr)
-        std::printf("DONE %d %d %.2f %.2f %s 0 0 %d %llu %llu %llu %llu\n", gen_cnt, n, pp_ms, tg_ms, finish, reused, (unsigned long long)(e.tier.hits - h0),
+        std::printf("DONE %d %d %.2f %.2f %s %llu %llu %d %llu %llu %llu %llu\n", gen_cnt, n, pp_ms, tg_ms, finish, mtp_accepted, mtp_drafted, reused, (unsigned long long)(e.tier.hits - h0),
                     (unsigned long long)(e.tier.hits - h0 + e.tier.misses - m0), pred_drafted, pred_accepted);
         if (look_drafted || pred_drafted)
             std::fprintf(stderr, "[ncx] spec: pred %llu/%llu accepted, lookup %llu/%llu accepted, %d tokens in %.0f ms\n", pred_accepted, pred_drafted, look_accepted, look_drafted,

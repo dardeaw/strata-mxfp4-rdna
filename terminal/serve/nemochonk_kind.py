@@ -17,7 +17,7 @@ The protocol (what nc_main.cpp --serve does today, checked against its source):
     stdin    GEN <max_new> [temperature=T | temp=T] [top_p=P] [min_p=M] [top_k=K] [seed=S] [prefill=1] <id>,<id>,...      STOP      QUIT | EXIT
              Defaults of the engine: greedy (temperature 0), top_p 1.0, min_p 0.005, top_k 0, seed 42.  An unknown key=value is IGNORED (no error): `image=<path>` does nothing here yet.
              Serve applies the model card's sampling (temperature 1.0, top_p 1.0, min_p 0.005) to a request that names none.
-             Predicted outputs (nc/fastmtp, ncx_serve.inc): the GEN key `predict=<id,id,...>` (the client's `prediction` as ids; GREEDY requests only, a sampled request decodes plain) and, in DONE,
+             Predicted outputs (nc/fastmtp, ncx_serve.inc): the GEN key `predict=<id,id,...>` (the client's `prediction` as ids; serve sends it with GREEDY requests only) and, in DONE,
              two more fields after the expert hits and lookups: `... <reused> <expert_hits> <expert_lookups> <pred_drafted> <pred_accepted>` (the engine has no INFO flag for it: an engine that does not
              know the key ignores it, and prints a shorter DONE, so nothing is reported).
     ids      <s> 1, </s> 2 (the stop id), [INST] 3, [/INST] 4, [AVAILABLE_TOOLS] 5/6, [TOOL_RESULTS] 7/8, [TOOL_CALLS] 9, [SYSTEM_PROMPT] 17/18, [ARGS] 32, [THINK] 34, [/THINK] 35, [MODEL_SETTINGS] 36/37
@@ -103,7 +103,7 @@ def config_effort(cfg: dict | None) -> str | None:
 
 #: Predicted outputs (OpenAI `prediction`, Mistral's too).  The request carries the text the client expects the reply to (most of) contain: a file with a small edit, a JSON with one field changed.
 #: Serve tokenises it with the model's tokenizer (plain text: a control token's spelling in it stays text) and sends it as the GEN key `predict=<id,id,...>` when the request is greedy (no
-#: temperature key: the engine's speculative decoding is greedy only).  The engine uses it as a draft source verified in one window, the output is what plain decoding gives, and DONE ends with
+#: temperature key).  The engine uses it as a draft source verified in one window, the output is what plain decoding gives, and DONE ends with
 #: `<pred_drafted> <pred_accepted>`: serve reports usage.completion_tokens_details.accepted_prediction_tokens = pred_accepted and rejected_prediction_tokens = pred_drafted - pred_accepted.
 #: An engine that does not take the key ignores it (unknown GEN keys are ignored) and prints no such fields: nothing is reported then, never an invented number.
 MAX_DRAFT = 16384
