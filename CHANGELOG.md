@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Qwen4-35B-A3B
+- **MXFP4 experts can use the INT8 matrix-core kernels on RDNA3** with
+  `STRATA_PF_FUSED=1 STRATA_PF_FUSED_MXFP4=1 STRATA_PF_F16=0`. Until now only
+  RDNA4 took them; without `STRATA_PF_F16=0` RDNA3 uses its FP16 kernels, and
+  without `STRATA_PF_FUSED_MXFP4=1` the older, slower path. **Not yet run on an
+  RDNA3 card:** both kernels pass the reference test in an emulation of the RDNA3
+  data layout on an RX 9070.
+- New test `hip_prefill_fused_iq_mxfp4`: MXFP4 prompt experts against reference
+  values. It is the first thing to run on an RDNA3 card.
+
 ### Mistral 5 NemoChonk Nano
 - **The INT8 prompt kernels now also have an RDNA3 / RDNA3.5 version** (experts
   and trunk; `NCX_GRP_I8=3`, `NCX_TRUNK_I8=1` with `NCX_WMMA_GEMM=1`). RDNA3 has
