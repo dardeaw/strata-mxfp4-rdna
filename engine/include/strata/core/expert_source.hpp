@@ -872,6 +872,36 @@ public:
     /// Lend-region slots whose experts the compact copy holds (the last ones of the cache).
     int64_t resident_lent_slots() const { return complement_lent_slots_; }
 
+    // ---- KV RAM SHARE: with KV streaming the K/V of the whole --max-context is pinned at the start, and a short
+    // conversation uses only its first cells.  Experts the RAM budget left out live in the cells behind the
+    // conversation (the memory is page-locked and mapped already, so nothing is registered or freed at run time);
+    // before the K/V reaches a place its expert is dropped, and it is read from the file again like before.
+    /// One expert-sized place in a host K/V array; `first_cell`: the lowest cell whose K/V would overwrite it.
+    struct KvPlace { uint8_t* host = nullptr; const uint8_t* dev = nullptr; int64_t first_cell = 0; };
+    /// Cuts `bytes` of one array (block-major pages of `page_cells` cells) into places, from its end down.
+    static void kv_places_of(uint8_t* cpu, const uint8_t* dev, uint64_t bytes, uint64_t page_bytes, int64_t page_cells,
+                             uint64_t place_bytes, std::vector<KvPlace>& out);
+    /// The largest expert: the size of a place.
+    uint64_t kv_place_bytes() const;
+    /// Takes the places and reads `rank`'s first experts that are neither in RAM nor in `on_gpu` into those past
+    /// `cells`, the hottest in the highest cells (dropped last).  After pin_cache_complement and reserve_exchanges'
+    /// rotation is off.  false (with `err`): the source is as before.
+    bool kv_share_start(std::vector<KvPlace> places, int64_t cells, const std::vector<std::pair<int32_t, int32_t>>& rank,
+                        const std::function<bool(int32_t, int32_t)>& on_gpu, std::string& err);
+    /// The K/V may write every cell below `cells` once this returns true (fewer than before gives places back).
+    /// The caller has nothing running: no prompt read, no window, no staged exchange.
+    bool kv_share_claim(int64_t cells);
+    /// Experts a prompt read from the files and copied into free places become part of the RAM copy.  Only between
+    /// windows; `host_res` (layer * n_expert + expert -> GPU slot or -1) keeps those the GPU holds out.
+    void kv_share_publish(const int32_t* host_res);
+    /// Every shared expert against the files; the number that differ.
+    int64_t kv_share_verify() const;
+    bool kv_sharing() const { return !kv_places_.empty(); }
+    int64_t kv_share_cells() const { return kv_claimed_; }
+    int64_t kv_share_held() const;
+    int64_t kv_share_dropped() const { return kv_dropped_; }
+    int64_t kv_share_taken() const { return kv_taken_; }
+
     // ---- the resident RAM mode and the adaptive tier.  A swap puts `in` (held here) into a GPU slot and evicts
     // `out` (held only by that slot).  Before the slot is overwritten the caller copies it back into an exchange
     // buffer and calls `stage_exchange`: `out` is then read from that buffer, and `in` still from here (the CPU
@@ -1335,6 +1365,22 @@ private:
     const uint8_t* complement_device_ = nullptr;
     uint64_t complement_bytes_ = 0;
     std::vector<uint64_t> complement_offsets_;
+    // an offset at or past kKvPlaceBase is a place in the K/V's host copy (kv_share_start), not in the arena
+    static constexpr uint64_t kKvPlaceBase = 1ull << 62;
+    uint8_t* place_host(uint64_t at, uint64_t bytes) const;
+    const uint8_t* place_device(uint64_t at) const;
+    void kv_share_keep(size_t index, const uint8_t* src, uint64_t bytes);
+    void kv_share_free_list();
+    std::vector<KvPlace> kv_places_;
+    std::vector<uint8_t> kv_used_;                      ///< per place: an expert of the copy lives there, or is on its way
+    std::vector<uint8_t> kv_coming_;                    ///< per expert: on its way into a place
+    std::vector<int32_t> kv_free_;                      ///< the free places, the highest cells last
+    std::vector<std::pair<size_t, int32_t>> kv_pending_;   ///< copied, not yet part of the RAM copy
+    std::atomic<int64_t> kv_room_{0};                   ///< kv_free_.size(), read without the lock
+    std::atomic<int64_t> kv_ready_{0};                  ///< kv_pending_.size()
+    mutable std::mutex kv_mu_;
+    uint64_t kv_place_bytes_ = 0;
+    int64_t kv_claimed_ = 0, kv_dropped_ = 0, kv_taken_ = 0;
     detail::ExchangeStorage exchange_storage_; // authoritative when active; original arenas still own memory
     bool complement_pinned_ = false;
     bool complement_partial_ = false;         ///< CS-T: only the first complement_pin_limit_ bytes are registered

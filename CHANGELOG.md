@@ -1,5 +1,44 @@
 # Changelog
 
+## v0.8.1 — Faster Short Prompts for Flash Next, INT8 on RDNA3 — 2026-12-25
+
+Release [`v0.8.1`](https://github.com/dardeaw/strata-mxfp4-rdna/releases/tag/v0.8.1).
+Source: `main` on top of v0.8.0. All numbers: RX 9070 16 GB (`gfx1201`). Nothing
+in this release has run on an RDNA3 card.
+
+### Qwen3.8-Flash-Next
+- **A long context no longer slows down short prompts as much.** With
+  `--kv-resident` the K/V of the whole `--max-context` is page-locked at the
+  start. The cells a conversation has not reached now hold experts that the RAM
+  budget left out (up to 1.6 GiB at 262K), and they leave before the K/V needs
+  the cells. On by default on AMD cards; `STRATA_KV_RAM_SHARE=0` turns it off.
+- RX 9070, 62 GB RAM, 262K context, against `v0.8.0`: 2K 310 -> 471 tok/s,
+  4K 569 -> 815, 8K 1,223 -> 1,666, 16K 2,297 -> 2,648; 32K to 210K within 2%.
+  Part of this comes from `--resident-budget-gib 50` instead of 48: at 48 the
+  sharing alone gives 362 / 648 / 1,389 / 2,165 tok/s.
+- `STRATA_KV_RAM_CHECK=1` (diagnostic) compares the shared experts with the
+  model files at each request.
+
+### Qwen4-35B-A3B
+- **MXFP4 experts can use the INT8 matrix-core kernels on RDNA3** with
+  `STRATA_PF_FUSED=1 STRATA_PF_FUSED_MXFP4=1 STRATA_PF_F16=0`. Until now only
+  RDNA4 took them; without `STRATA_PF_F16=0` RDNA3 uses its FP16 kernels, and
+  without `STRATA_PF_FUSED_MXFP4=1` the older, slower path. **Not yet run on an
+  RDNA3 card:** both kernels pass the reference test in an emulation of the RDNA3
+  data layout on an RX 9070.
+- New test `hip_prefill_fused_iq_mxfp4`: MXFP4 prompt experts against reference
+  values. It is the first thing to run on an RDNA3 card.
+
+### Mistral 5 NemoChonk Nano
+- **The INT8 prompt kernels now also have an RDNA3 / RDNA3.5 version** (experts
+  and trunk; `NCX_GRP_I8=3`, `NCX_TRUNK_I8=1` with `NCX_WMMA_GEMM=1`). RDNA3 has
+  no FP8 matrix instruction, so INT8 is the fast path there. **Not yet run on an
+  RDNA3 card:** it compiles for gfx1100 / gfx1101, and an emulation of the RDNA3
+  data layout on an RX 9070 gives the same text as the RDNA4 kernels. Without
+  these settings RDNA3 keeps the FP16 kernels.
+- `NCX_GRP_FP8` and `NCX_EXPERT_IU4` are ignored with a message on cards other
+  than RDNA4. Their kernels are empty there, so the output would have been wrong.
+
 ## v0.8.0 — Concurrent NemoChonk, Faster Prefill, Qwen4 Always Thinks — 2026-12-25
 
 Release [`v0.8.0`](https://github.com/dardeaw/strata-mxfp4-rdna/releases/tag/v0.8.0).

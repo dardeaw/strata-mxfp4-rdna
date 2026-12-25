@@ -67,56 +67,59 @@ Concurrent decode (`--batch 4`, coding prompts, temp 0, 384 tokens per stream, m
 
 Beyond `--batch 4` requests queue.
 
-### Qwen3.8-Flash-Next-MXFP4 (`v0.8.0`) — RX 9070 (16 GB, gfx1201)
+### Qwen3.8-Flash-Next-MXFP4 (`v0.8.1`) — RX 9070 (16 GB, gfx1201)
 
 Measured with [`tools/bench_protocol.py`](tools/bench_protocol.py) on AMD Radeon RX 9070 (16 GB, `gfx1201`, Nobara Linux), Core Ultra 7 265K, 62 GB RAM, 2026-12-25, `STRATA_GEOMETRY=flash_next`, running `Qwen3.8-Flash-Next-MXFP4-ngramQ8-NextN.gguf` + `--mtp` (`--kv q4_0 --kv-resident 32768`, `--spec 4 --spec-min-p 0.5`, `--adapt-every 8 --adapt-decay 0.85 --adapt-swaps 256 --adapt-async 1`, `--vram-reserve-mib 1536`) with these settings for a PC with 64 GB RAM:
 
 ```sh
---resident-budget-gib 48 --prefill auto:8192
+--resident-budget-gib 50 --prefill auto:8192
 STRATA_UNBUFFERED_LOAD=1 STRATA_LEND_RESERVE=100
 STRATA_PREFILL_LAYER_MAJOR=1 STRATA_LM_HIP=1 STRATA_PREFILL_LM_TOKENS=32768
+STRATA_PREFILL_STREAM_MIN=8800
 ```
 
-The experts do not all fit in 64 GB RAM, so some are read from the SSD. `STRATA_UNBUFFERED_LOAD=1` keeps those reads out of the page cache: with cached reads Linux moves memory that the GPU is using, and the driver then stops the GPU, for up to 29 s in our runs. Prompts were measured up to 210K tokens: 250K does not fit this RAM.
+The experts do not all fit in 64 GB RAM, so some are read from the SSD. `STRATA_UNBUFFERED_LOAD=1` keeps those reads out of the page cache: with cached reads Linux moves memory that the GPU is using, and the driver then stops the GPU, for up to 29 s in our runs. Prompts were measured up to 210K tokens: 250K does not fit this RAM. At least 1.6 GB of RAM stayed free in the whole run; with less than 62 GB or other programs open, use `--resident-budget-gib 48`.
 
-#### Prefill Ladder (`--parallel 1`, `--max-context 262144`, Cold context, unique nonce, `max_tokens=1`, one run)
+The K/V cells of the 262K context that a conversation has not reached yet hold more experts (up to 1.6 GiB). They make room as the conversation grows, so short prompts are faster and the context stays 262K. This is on by default on AMD cards; `STRATA_KV_RAM_SHARE=0` turns it off. New in `v0.8.1`.
+
+#### Prefill Ladder (`--parallel 1`, `--max-context 262144`, unique prompts after a warm-up prompt, `max_tokens=1`, 2K-32K median of 3 runs)
 
 | Target Tokens | Actual `prompt_n` | Prefill Speed | Wall Time |
 |---:|---:|---:|---:|
-| 2,048 | 2,050 | **274.0 tok/s** | 7.5 s |
-| 4,096 | 4,061 | **610.1 tok/s** | 6.7 s |
-| 8,192 | 8,238 | **1,124.9 tok/s** | 7.3 s |
-| 16,384 | 16,316 | **2,069.9 tok/s** | 7.9 s |
-| 32,768 | 32,580 | **2,214.6 tok/s** | 14.7 s |
-| 65,536 | 65,267 | **2,532.5 tok/s** | 25.8 s |
-| 131,072 | 130,459 | **2,583.7 tok/s** | 50.6 s |
-| 210,000 | 208,725 | **2,406.6 tok/s** | 86.9 s |
+| 2,048 | 2,049 | **470.8 tok/s** | 4.4 s |
+| 4,096 | 4,055 | **815.3 tok/s** | 5.0 s |
+| 8,192 | 8,234 | **1,665.6 tok/s** | 5.0 s |
+| 16,384 | 16,303 | **2,647.5 tok/s** | 6.2 s |
+| 32,768 | 32,604 | **2,687.5 tok/s** | 12.2 s |
+| 65,536 | 65,211 | **2,732.2 tok/s** | 23.9 s |
+| 131,072 | 130,345 | **2,608.7 tok/s** | 50.1 s |
+| 210,000 | 208,539 | **2,471.2 tok/s** | 84.5 s |
 
-A prompt of any length reads the experts it needs once, which takes about 7 s here, so short prompts are slow. The `v0.6.0` table was higher at 2K-32K (807 tok/s at 2K, 2,580 at 32K) and for decode; we could not reproduce it on this PC with the older engine build it had before either (441 tok/s at 2K, 1,775 at 32K, 2,165 at 128K).
+Short prompts still wait for the SSD: the experts that fit neither in VRAM nor in RAM are read once per prompt, at the 1.6 GB/s of this PC's SSD. The first prompt after a start is slower, and the first long one had a GPU pause of up to 2 s.
 
 #### Decode Scenarios (Cold KV, MTP `spec=4`, median of 3 runs)
 
 | Scenario | Temperature | Engine Speed | MTP Acceptance |
 |---|---:|---:|---:|
-| `prose` | 0.4 | **33.4 tok/s** | 46.8% |
-| `fib` | 0.4 | **60.8 tok/s** | 81.2% |
-| `json` | 0.0 | **49.0 tok/s** | 95.0% |
-| `code` | 0.0 | **83.4 tok/s** | 84.9% |
-| `repeat` | 0.0 | **57.1 tok/s** | 63.6% |
+| `prose` | 0.4 | **40.8 tok/s** | 52.7% |
+| `fib` | 0.4 | **65.7 tok/s** | 88.0% |
+| `json` | 0.0 | **55.2 tok/s** | 80.9% |
+| `code` | 0.0 | **87.9 tok/s** | 78.6% |
+| `repeat` | 0.0 | **67.6 tok/s** | 66.7% |
 
 #### 8-Task ReAct Agent Suite
 - Tool selection accuracy: **8/8 (100%)**
-- Decode throughput: **48.9 – 77.7 tok/s**
-- Five facts hidden in a 102,384-token prompt: **5/5** found
+- Decode throughput: **61.0 – 92.2 tok/s**
+- Five facts hidden in a 100,088-token prompt: **5/5** found
 
-#### 4-Way Concurrency Decode (`v0.6.0`, not measured again; `--parallel 4`, `--max-context 32768`, `max_tokens=128`, `temperature=0.0`)
+#### Concurrent requests (`--parallel 4`, `--max-context 32768`, `--resident-budget-gib 48`, coding prompts, temp 0, 384 tokens per stream, mean of 3 runs, wall clock including prefill)
 
-| Concurrency | Wall Time | Total Tokens | Aggregate Throughput | Avg Per-Stream Speed |
-|---:|---:|---:|---:|---:|
-| `c=1` | 2.38 s | 128 | **53.7 tok/s** | 89.8 tok/s |
-| `c=2` | 5.87 s | 256 | **43.6 tok/s** | 32.6 tok/s |
-| `c=3` | 7.77 s | 384 | **49.4 tok/s** | 24.2 tok/s |
-| `c=4` | 9.11 s | 512 | **56.2 tok/s** | 20.1 tok/s |
+| Requests | Aggregate | Slowest stream (decode) |
+|---:|---:|---:|
+| 1 | **66.1 tok/s** | 73.9 tok/s |
+| 2 | **71.8 tok/s** | 38.9 tok/s |
+| 3 | **81.6 tok/s** | 28.8 tok/s |
+| 4 | **83.2 tok/s** | 21.9 tok/s |
 
 ## NemoChonk-Nano-95B-A7B (Mistral 5 Nano): which model to download
 

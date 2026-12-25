@@ -12689,6 +12689,40 @@ int main(int argc, char** argv) {
             else
                 err = whole_err + "; " + err;
         }
+        // KV RAM SHARE: the K/V of the whole --max-context is page-locked RAM from the start; the cells a conversation
+        // has not reached hold experts the RAM budget left out (FileExpertSource::kv_share_start).  On by default on
+        // HIP, where it was measured; STRATA_KV_RAM_SHARE=1/0 decides anywhere.
+        if (resident_ok && o.serve && stages.empty() && o.resident_budget > 0 && ss.qsa_states != nullptr) {
+            const char* v = std::getenv("STRATA_KV_RAM_SHARE");
+#if defined(STRATA_USE_HIP)
+            const bool share = v == nullptr || v[0] != '0';
+#else
+            const bool share = v != nullptr && v[0] == '1';
+#endif
+            if (share) {
+                const auto share_t0 = std::chrono::steady_clock::now();
+                std::vector<strata::core::FileExpertSource::KvPlace> places;
+                uint64_t kv_bytes = 0;
+                for (int64_t j = 0; j < ss.qsa_alloc; ++j)
+                    for (const auto& r : strata::core::qsa_kv_host_runs(ss.qsa_states[ss.qsa_ord0 + j], g)) {
+                        kv_bytes += r.bytes;
+                        strata::core::FileExpertSource::kv_places_of(r.cpu, r.dev, r.bytes, r.page_bytes, r.page_cells,
+                                                                     src.kv_place_bytes(), places);
+                    }
+                std::string why;
+                if (!places.empty() &&
+                    src.kv_share_start(std::move(places), std::min<int64_t>(o.max_context, 16384), rank_all,
+                                       [&](int32_t l, int32_t e) { return xcache.slot_of(l, e) >= 0; }, why))
+                    std::fprintf(stderr, "strata generate: KV RAM share: %lld more experts (%.2f GiB) in RAM, in the %.2f GiB "
+                                         "K/V of the cells no conversation has reached; they make room as one grows (%.1f s)\n",
+                                 (long long) src.kv_share_held(),
+                                 (double) (src.kv_share_held() * (int64_t) src.kv_place_bytes()) / 1073741824.0,
+                                 (double) kv_bytes / 1073741824.0,
+                                 std::chrono::duration<double>(std::chrono::steady_clock::now() - share_t0).count());
+                else if (!why.empty())
+                    std::fprintf(stderr, "strata generate: KV RAM share is off: %s\n", why.c_str());
+            }
+        }
         // the startup reads are done: the view of experts.bin back, the file tier as chosen above
         bool startup_kept = false;
         if (src.startup_unbuffered()) {
@@ -16748,6 +16782,27 @@ int main(int argc, char** argv) {
                 cudaDeviceSynchronize();
             }
         };
+        // KV RAM SHARE: room for `cells` cells of the main session's K/V in the RAM the experts borrow (`trim`: this
+        // request needs no more, so the cells behind it may hold experts again).  The margin covers a prompt chunk's
+        // padding and a window's drafts; the step keeps a growing reply from dropping experts at every window.
+        static const bool kvr_check = [] { const char* v = std::getenv("STRATA_KV_RAM_CHECK"); return v != nullptr && v[0] == '1'; }();
+        auto kvr_claim = [&](int64_t cells, bool trim) -> bool {
+            if (!src.kv_sharing()) return true;
+            constexpr int64_t kStep = 8192;
+            const int64_t had = src.kv_share_cells();
+            const int64_t want = std::min<int64_t>(o.max_context, (cells + 1024 + kStep - 1) / kStep * kStep);
+            if (want <= had && !(trim && want + kStep < had)) return true;
+            adapt_quiesce();
+            const int64_t held = src.kv_share_held();
+            if (!src.kv_share_claim(want)) {
+                std::printf("ERR KV RAM share: the K/V could not take its RAM back from the experts\n");
+                std::fflush(stdout);
+                return false;
+            }
+            std::fprintf(stderr, "strata serve: KV RAM share: the K/V has %lld cells (had %lld); experts in the rest: %lld -> %lld\n",
+                         (long long) want, (long long) had, (long long) held, (long long) src.kv_share_held());
+            return true;
+        };
         // --pipeline-windows 2: the loop has drained (nothing in flight on either card): what waits for a gap goes now,
         // and the round in flight goes on unfenced (a_pl_idle unset) from the next tick, the next request's drain.  The
         // job's work is the host's alone, so the wait for it ends.
@@ -19672,6 +19727,7 @@ int main(int argc, char** argv) {
                         refuse(err);
                         continue;
                     }
+                    if (!kvr_claim((int64_t) image.live.ids.size() + 256, false)) return 1;
                     // the elastic K/V (--kv-grow) maps only the cells it has grown to: make room for the file's cells
                     if (!kvg_ensure((int64_t) image.live.ids.size() + 256, adapt_quiesce)) {
                         refuse("the K/V cannot grow to the saved conversation: no VRAM is left", strata::core::SessionError::memory);
@@ -20183,6 +20239,11 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: --prefill-head-alias: prompt workspace rebuilt in %.1f ms\n",
                              std::chrono::duration<double, std::milli>(Clock::now() - head_t0).count());
             }
+            if (!kvr_claim(n + 256, false)) return 1;
+            src.kv_share_publish(host_res.empty() ? nullptr : host_res.data());
+            if (kvr_check && src.kv_sharing())
+                std::fprintf(stderr, "strata serve: KV RAM share: check: %lld experts held, %lld differ from the files\n",
+                             (long long) src.kv_share_held(), (long long) src.kv_share_verify());
             auto kv_quiesce = adapt_quiesce;
             if (kvg.on) {   // the elastic K/V: this prompt's cells (it gives back what it does not need below)
                 // a failed growth may leave the tier half-changed: the engine stops (as for any CUDA failure)
@@ -20951,6 +21012,7 @@ int main(int argc, char** argv) {
                                  std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
                 }
             }
+            if (incoming && !kvr_claim((int64_t) incoming->live.ids.size() + 256, false)) return 1;
             // the elastic K/V: a parked conversation is restored whole, and it may be longer than this prompt
             // (STRATA_PARK_VRAM_MIB: the parked K/V copies in VRAM go first, then one more try)
             if (incoming && !kvg_ensure((int64_t) incoming->live.ids.size() + 256, kv_quiesce) &&
@@ -21081,6 +21143,7 @@ int main(int argc, char** argv) {
             else
                 checks.erase(std::remove_if(checks.begin(), checks.end(), off_path), checks.end());
             live_ok = false;   // until this request has finished, the session is in between
+            if (!kvr_claim(n + 256, true)) return 1;   // (the outgoing session is parked: its cells are free)
             // the elastic K/V: the outgoing session is parked and this request rewrites every cell from `resume` on,
             // so cells past this prompt's are no longer anyone's - far more than it needs go back to the cache
             if (kvg.on) {
@@ -24068,6 +24131,8 @@ int main(int argc, char** argv) {
                     cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
                                cudaMemcpyHostToDevice);
                 }
+                if (!kvr_claim(p + T + 64, false)) return 1;
+                src.kv_share_publish(host_res.empty() ? nullptr : host_res.data());
                 // the elastic K/V: the window's cells and the drafter's beyond them
                 if (kvg.on && p + T + 64 > kvg.cells &&
                     !kvg_ensure(p + T + 64, adapt_quiesce)) {

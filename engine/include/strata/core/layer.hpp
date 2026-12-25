@@ -47,6 +47,7 @@
 #include <cstdlib>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 #include <string>
 
 namespace strata::core {
@@ -320,6 +321,15 @@ int64_t qsa_kv_resident();
 int64_t qsa_kv_resident_min();
 /// Pinned host bytes the streamed states hold (their host copies).
 uint64_t qsa_kv_host_bytes();
+/// One K or V array of a streamed state's host copy: page-major, so the cells past the conversation are its tail.
+struct KvHostRun {
+    uint8_t* cpu = nullptr;          ///< the CPU's address
+    const uint8_t* dev = nullptr;    ///< the same bytes as the GPU reads them
+    uint64_t bytes = 0, page_bytes = 0;
+    int64_t page_cells = 0;
+};
+/// The state's K and V arrays (the scale arrays are left out: too small to lend). Empty: no host copy.
+std::vector<KvHostRun> qsa_kv_host_runs(const QsaState& st, const ModelGeometry& g);
 /// Plan v0.3 P7: store K/V as INT8 with FP16 scales per 64 values (half the VRAM of FP16). Set before sizing and
 /// initializing the session; default off until gate G-C accepts it.
 void qsa_set_kv_int8(bool enabled);

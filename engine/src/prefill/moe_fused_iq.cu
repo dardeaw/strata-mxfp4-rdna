@@ -3177,7 +3177,7 @@ bool gu_covered(int t) {
 #endif
 #if defined(__HIPCC__)
            || (t == T_Q2_0 && dev_info().w12)
-           || (t == T_MXFP4 && (dev_info().w12 || (f16::requested() && mxfp4_fused_on())))   // gfx12: the native Q2_0 pack's gate/up on native_w11_kernel (64-value blocks)
+           || (t == T_MXFP4 && (dev_info().w12 || ((f16::requested() || dev_info().g11_wmma) && mxfp4_fused_on())))   // gfx12: native_w11_kernel (int8); gfx11 with STRATA_PF_FUSED_MXFP4=1: the F16 kernel, or without STRATA_PF_F16 the same int8 one
            || ((t == T_Q4_K || t == T_Q5_K) && kq_on())   // the gfx11 kernels only
            || ((t == T_TQK6 || t == T_TQ2_T) && tq_hip_device(dev_info()))   // STRATA_PF_FUSED_TQ=1 on gfx12; gfx1151 by fused_tq_hip.hpp
            || (t == T_Q8_0 && dev_info().w12 && q8gu_hip_requested())   // STRATA_PF_FUSED_Q8GU=1 on gfx12
@@ -3189,7 +3189,7 @@ bool gu_covered(int t) {
 bool d_covered(int t) {
     return t == T_Q2_0 || t == T_IQ4_NL
 #if defined(__HIPCC__)
-           || (t == T_MXFP4 && (dev_info().w12 || (f16::requested() && mxfp4_fused_on())))
+           || (t == T_MXFP4 && (dev_info().w12 || ((f16::requested() || dev_info().g11_wmma) && mxfp4_fused_on())))
            || ((t == T_Q5_1 || t == T_Q8_0 || ((t == T_Q5_K || t == T_Q6_K) && D_ROWS_K % 256 == 0)) && kq_on())
 #endif
         ;
