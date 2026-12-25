@@ -1719,6 +1719,14 @@ void FileExpertSource::close() {
     complement_device_ = nullptr;
     complement_bytes_ = 0;
     complement_offsets_.clear();
+    kv_places_.clear();
+    kv_used_.clear();
+    kv_coming_.clear();
+    kv_free_.clear();
+    kv_pending_.clear();
+    kv_room_.store(0);
+    kv_ready_.store(0);
+    kv_claimed_ = kv_dropped_ = kv_taken_ = 0;
     complement_pinned_ = false;
     complement_partial_ = false;
     complement_registered_ = false;
@@ -3910,6 +3918,7 @@ bool FileExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
     file_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
                        std::memory_order_relaxed);
     file_read_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+    kv_share_keep(index, dst, bytes);
     return true;
 }
 
@@ -3939,6 +3948,9 @@ bool FileExpertSource::copy_blobs(const int32_t* layers, const int32_t* experts,
     if (!read_direct(fills.data(), fills.size()))
         for (const Fill& f : fills)   // a failed batch: each blob on its own (copy_from_files falls back to the mapping)
             if (!copy_from_files(f.layer, f.e, f.dst)) return false;
+    if (kv_room_.load(std::memory_order_relaxed) > 0)
+        for (const Fill& f : fills)
+            kv_share_keep((size_t) f.layer * (size_t) n_expert_ + (size_t) f.e, f.dst, layer_blob_bytes_[(size_t) f.layer]);
     file_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
                        std::memory_order_relaxed);
     file_read_bytes_.fetch_add(bytes, std::memory_order_relaxed);
@@ -4858,7 +4870,208 @@ bool FileExpertSource::pin_cache_complement(
 
 const uint8_t* FileExpertSource::resident_blob(size_t index) const {
     if (exchange_storage_.active()) return exchange_storage_.resident(index).host;
+    if (index < complement_offsets_.size() && complement_offsets_[index] != kNoComplement &&
+        complement_offsets_[index] >= kKvPlaceBase)
+        return kv_places_[(size_t) (complement_offsets_[index] - kKvPlaceBase)].host;
     return detail::cache_complement_blob_or_fallback(index, complement_offsets_, complement_host_, nullptr);
+}
+
+uint8_t* FileExpertSource::place_host(uint64_t at, uint64_t bytes) const {
+    if (at == kNoComplement) return nullptr;
+    if (at >= kKvPlaceBase) {
+        const uint64_t i = at - kKvPlaceBase;
+        return i < kv_places_.size() && bytes <= kv_place_bytes_ ? kv_places_[(size_t) i].host : nullptr;
+    }
+    if (complement_host_ == nullptr || at > complement_bytes_ || bytes > complement_bytes_ - at) return nullptr;
+    return (uint8_t*) complement_host_ + (size_t) at;
+}
+
+const uint8_t* FileExpertSource::place_device(uint64_t at) const {
+    return at >= kKvPlaceBase ? kv_places_[(size_t) (at - kKvPlaceBase)].dev : complement_device_ + (size_t) at;
+}
+
+// ---- KV RAM SHARE (the header says what it is)
+void FileExpertSource::kv_places_of(uint8_t* cpu, const uint8_t* dev, uint64_t bytes, uint64_t page_bytes,
+                                    int64_t page_cells, uint64_t place_bytes, std::vector<KvPlace>& out) {
+    if (cpu == nullptr || dev == nullptr || page_bytes == 0 || place_bytes == 0) return;
+    const uintptr_t base = (uintptr_t) cpu;
+    uintptr_t end = base + (uintptr_t) bytes;
+    while (end - base >= place_bytes) {
+        const uintptr_t at = (end - (uintptr_t) place_bytes) & ~(uintptr_t) 4095;
+        if (at < base) break;
+        const uint64_t off = (uint64_t) (at - base);
+        out.push_back({cpu + off, dev + off, (int64_t) (off / page_bytes) * page_cells});
+        end = at;
+    }
+}
+
+uint64_t FileExpertSource::kv_place_bytes() const {
+    uint64_t b = 0;
+    for (const uint64_t x : layer_blob_bytes_) b = std::max(b, x);
+    return b;
+}
+
+void FileExpertSource::kv_share_free_list() {   // kv_mu_ held
+    kv_free_.clear();
+    for (size_t i = 0; i < kv_places_.size(); ++i)   // the places are in ascending cells
+        if (!kv_used_[i] && kv_places_[i].first_cell >= kv_claimed_) kv_free_.push_back((int32_t) i);
+    kv_room_.store((int64_t) kv_free_.size(), std::memory_order_release);
+}
+
+bool FileExpertSource::kv_share_start(std::vector<KvPlace> places, int64_t cells,
+                                      const std::vector<std::pair<int32_t, int32_t>>& rank,
+                                      const std::function<bool(int32_t, int32_t)>& on_gpu, std::string& err) {
+    if (!complement_ready_ || !complement_pinned_ || complement_device_ == nullptr || exchange_storage_.active() ||
+        !kv_places_.empty()) {
+        err = "it needs the page-locked RAM copy of the experts, without STRATA_EXCHANGE_ROTATE";
+        return false;
+    }
+    if (places.empty()) { err = "no K/V array is large enough for an expert"; return false; }
+    std::stable_sort(places.begin(), places.end(),
+                     [](const KvPlace& a, const KvPlace& b) { return a.first_cell < b.first_cell; });
+    // the experts read from the files today, the hottest first, then the ones the profile does not name
+    std::vector<size_t> want;
+    std::vector<uint8_t> seen(complement_offsets_.size(), 0);
+    auto offer = [&](int64_t l, int64_t e) {
+        if (l < 0 || e < 0 || l >= n_layers_ || e >= n_expert_) return;
+        const size_t i = (size_t) l * (size_t) n_expert_ + (size_t) e;
+        if (seen[i]) return;
+        seen[i] = 1;
+        if (complement_offsets_[i] == kNoComplement && !on_gpu((int32_t) l, (int32_t) e)) want.push_back(i);
+    };
+    for (const auto& p : rank) offer(p.first, p.second);
+    for (int64_t l = 0; l < n_layers_; ++l)
+        for (int64_t e = 0; e < n_expert_; ++e) offer(l, e);
+    if (want.empty()) { err = "every expert is in RAM already"; return false; }
+    struct Job { size_t index; int32_t place; };
+    std::vector<Job> jobs;
+    for (size_t k = places.size(); k-- > 0 && jobs.size() < want.size() && places[k].first_cell >= cells;)
+        jobs.push_back({want[jobs.size()], (int32_t) k});
+    std::sort(jobs.begin(), jobs.end(), [](const Job& a, const Job& b) { return a.index < b.index; });   // file order
+    std::atomic<size_t> next{0};
+    std::vector<uint8_t> ok(jobs.size(), 0);
+    auto reader = [&] {
+        constexpr size_t kRun = 16;
+        int32_t ls[kRun], es[kRun];
+        uint8_t* dst[kRun];
+        for (;;) {
+            const size_t a = next.fetch_add(kRun);
+            if (a >= jobs.size()) return;
+            const size_t n = std::min(kRun, jobs.size() - a);
+            for (size_t j = 0; j < n; ++j) {
+                ls[j] = (int32_t) (jobs[a + j].index / (size_t) n_expert_);
+                es[j] = (int32_t) (jobs[a + j].index % (size_t) n_expert_);
+                dst[j] = places[(size_t) jobs[a + j].place].host;
+            }
+            if (copy_blobs(ls, es, dst, n)) std::fill(ok.begin() + (ptrdiff_t) a, ok.begin() + (ptrdiff_t) (a + n), (uint8_t) 1);
+        }
+    };
+    std::vector<std::thread> th;
+    for (int i = 0; i < 4; ++i) th.emplace_back(reader);
+    for (auto& t : th) t.join();
+    std::lock_guard<std::mutex> lk(kv_mu_);
+    kv_places_ = std::move(places);
+    kv_place_bytes_ = kv_place_bytes();
+    kv_used_.assign(kv_places_.size(), 0);
+    kv_coming_.assign(complement_offsets_.size(), 0);
+    kv_claimed_ = cells;
+    for (size_t j = 0; j < jobs.size(); ++j) {
+        if (!ok[j]) continue;
+        complement_offsets_[jobs[j].index] = kKvPlaceBase + (uint64_t) jobs[j].place;
+        kv_used_[(size_t) jobs[j].place] = 1;
+    }
+    kv_share_free_list();
+    return true;
+}
+
+bool FileExpertSource::kv_share_claim(int64_t cells) {
+    if (kv_places_.empty()) return true;
+    if (!staged_.empty()) return false;   // a swap in flight could still write a place given up here
+    std::lock_guard<std::mutex> lk(kv_mu_);
+    if (cells > kv_claimed_) {
+        ForesightSwap* fs = fs_swap_.load(std::memory_order_acquire);
+        for (size_t i = 0; i < complement_offsets_.size(); ++i) {
+            const uint64_t at = complement_offsets_[i];
+            if (at == kNoComplement || at < kKvPlaceBase) continue;
+            const size_t k = (size_t) (at - kKvPlaceBase);
+            if (kv_places_[k].first_cell >= cells) continue;
+            const int64_t l = (int64_t) (i / (size_t) n_expert_);
+            const int32_t e = (int32_t) (i % (size_t) n_expert_);
+            if (fs != nullptr) fs->hold(l, e);
+            complement_offsets_[i] = kNoComplement;
+            if (fs != nullptr) fs->unhold(l, e);
+            kv_used_[k] = 0;
+            ++kv_dropped_;
+        }
+        size_t w = 0;
+        for (const auto& p : kv_pending_) {
+            if (kv_places_[(size_t) p.second].first_cell >= cells) { kv_pending_[w++] = p; continue; }
+            kv_used_[(size_t) p.second] = 0;
+            kv_coming_[p.first] = 0;
+        }
+        kv_pending_.resize(w);
+        kv_ready_.store((int64_t) w, std::memory_order_release);
+    }
+    kv_claimed_ = cells;
+    kv_share_free_list();
+    return true;
+}
+
+// a reader thread has `index`'s bytes from the files: a free place keeps a copy
+void FileExpertSource::kv_share_keep(size_t index, const uint8_t* src, uint64_t bytes) {
+    if (kv_room_.load(std::memory_order_acquire) <= 0 || bytes > kv_place_bytes_) return;
+    int32_t k;
+    {
+        std::lock_guard<std::mutex> lk(kv_mu_);
+        if (kv_free_.empty() || kv_coming_[index]) return;
+        k = kv_free_.back();
+        kv_free_.pop_back();
+        kv_room_.store((int64_t) kv_free_.size(), std::memory_order_release);
+        kv_used_[(size_t) k] = 1;
+        kv_coming_[index] = 1;
+    }
+    std::memcpy(kv_places_[(size_t) k].host, src, (size_t) bytes);
+    std::lock_guard<std::mutex> lk(kv_mu_);
+    kv_pending_.emplace_back(index, k);
+    kv_ready_.store((int64_t) kv_pending_.size(), std::memory_order_release);
+}
+
+void FileExpertSource::kv_share_publish(const int32_t* host_res) {
+    if (kv_ready_.load(std::memory_order_acquire) == 0 || !staged_.empty()) return;
+    std::lock_guard<std::mutex> lk(kv_mu_);
+    for (const auto& p : kv_pending_) {
+        kv_coming_[p.first] = 0;
+        if (complement_offsets_[p.first] == kNoComplement && (host_res == nullptr || host_res[p.first] < 0) &&
+            (override_.empty() || override_[p.first] == nullptr)) {
+            complement_offsets_[p.first] = kKvPlaceBase + (uint64_t) p.second;
+            ++kv_taken_;
+        } else {
+            kv_used_[(size_t) p.second] = 0;
+        }
+    }
+    kv_pending_.clear();
+    kv_ready_.store(0, std::memory_order_release);
+    kv_share_free_list();
+}
+
+int64_t FileExpertSource::kv_share_held() const {
+    int64_t n = 0;
+    for (const uint64_t at : complement_offsets_) n += at != kNoComplement && at >= kKvPlaceBase;
+    return n;
+}
+
+int64_t FileExpertSource::kv_share_verify() const {
+    std::vector<uint8_t> buf((size_t) kv_place_bytes_);
+    int64_t bad = 0;
+    for (size_t i = 0; i < complement_offsets_.size(); ++i) {
+        const uint64_t at = complement_offsets_[i];
+        if (at == kNoComplement || at < kKvPlaceBase) continue;
+        const int64_t l = (int64_t) (i / (size_t) n_expert_), e = (int64_t) (i % (size_t) n_expert_);
+        if (!copy_from_files(l, e, buf.data()) ||
+            std::memcmp(buf.data(), kv_places_[(size_t) (at - kKvPlaceBase)].host, (size_t) layer_blob_bytes_[(size_t) l]) != 0)
+            ++bad;
+    }
+    return bad;
 }
 
 bool FileExpertSource::has_resident(int64_t layer, int64_t expert) const {
@@ -4893,7 +5106,7 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err, int64_t bo
     bounce = std::max<int64_t>(0, std::min(bounce, n));
     const uint64_t rotate_total = detail::ExchangeStorage::exchange_bytes_needed(layer_blob_bytes_, (size_t) n, (size_t) bounce);
     const bool eligible = requested && rotate_total != 0 && rotate_total <= std::numeric_limits<size_t>::max() &&
-                          complement_pinned_ && !complement_partial_ &&
+                          complement_pinned_ && !complement_partial_ && kv_places_.empty() &&
                           complement_host_ && complement_device_ && complement_bytes_ > 0;
     const size_t total = eligible ? (size_t) rotate_total : (size_t) n * (size_t) blob;
     void* p = nullptr;
@@ -5004,9 +5217,8 @@ int64_t FileExpertSource::commit_exchanges() {
             continue;
         }
         const uint64_t at = complement_offsets_[x.in];
-        if (src != nullptr && at != kNoComplement && at <= complement_bytes_ && x.bytes <= complement_bytes_ - at &&
-            complement_host_ != nullptr) {
-            std::memcpy((uint8_t*) complement_host_ + (size_t) at, src, (size_t) x.bytes);
+        if (uint8_t* dst = place_host(at, x.bytes); src != nullptr && dst != nullptr) {
+            std::memcpy(dst, src, (size_t) x.bytes);
             if (detail::exchange_cache_complement(complement_offsets_, x.in, x.out)) ++n;
         }
         override_[x.out] = nullptr;
@@ -5026,8 +5238,7 @@ bool FileExpertSource::replace_resident(int64_t layer, int64_t in, int64_t out) 
     if (i_in >= complement_offsets_.size() || i_out >= complement_offsets_.size()) return false;
     if (!override_.empty() && (override_[i_in] != nullptr || override_[i_out] != nullptr)) return false;
     const uint64_t at = complement_offsets_[i_out], bytes = layer_blob_bytes_[(size_t) layer];
-    if (at == kNoComplement || complement_offsets_[i_in] != kNoComplement || at > complement_bytes_ ||
-        bytes > complement_bytes_ - at) return false;
+    if (complement_offsets_[i_in] != kNoComplement || place_host(at, bytes) == nullptr) return false;
     (void) at;
     // read beside the copy first: a failed read leaves `out` where it was
     if (ram_adapt_buf_.size() < (size_t) bytes) ram_adapt_buf_.resize((size_t) bytes);
@@ -5048,8 +5259,7 @@ bool FileExpertSource::replace_resident_staged(int64_t layer, int64_t in, int64_
     if (i_in >= complement_offsets_.size() || i_out >= complement_offsets_.size()) return false;
     if (!override_.empty() && (override_[i_in] != nullptr || override_[i_out] != nullptr)) return false;
     const uint64_t at = complement_offsets_[i_out], bytes = layer_blob_bytes_[(size_t) layer];
-    if (at == kNoComplement || complement_offsets_[i_in] != kNoComplement || at > complement_bytes_ ||
-        bytes > complement_bytes_ - at || bytes > stage_blob_) return false;
+    if (complement_offsets_[i_in] != kNoComplement || place_host(at, bytes) == nullptr || bytes > stage_blob_) return false;
     ForesightSwap* fs = fs_swap_.load(std::memory_order_acquire);
     bool moved = false;
     {
@@ -5058,7 +5268,7 @@ bool FileExpertSource::replace_resident_staged(int64_t layer, int64_t in, int64_
         const auto it = stage_of_.find((int64_t) i_in);
         if (it == stage_of_.end() || stage_busy_[it->second] || stage_key_[it->second] != (int64_t) i_in) return false;
         if (fs != nullptr) fs->hold(layer, (int32_t) out);
-        std::memcpy((uint8_t*) complement_host_ + (size_t) at, stage_buf_[it->second].get(), (size_t) bytes);
+        std::memcpy(place_host(at, bytes), stage_buf_[it->second].get(), (size_t) bytes);
         moved = detail::exchange_cache_complement(complement_offsets_, i_out, i_in);
         if (fs != nullptr) fs->unhold(layer, (int32_t) out);
     }
@@ -5077,12 +5287,11 @@ bool FileExpertSource::install_resident(int64_t layer, int64_t in, int64_t out, 
     if (i_in >= complement_offsets_.size() || i_out >= complement_offsets_.size()) return false;
     if (!override_.empty() && (override_[i_in] != nullptr || override_[i_out] != nullptr)) return false;
     const uint64_t at = complement_offsets_[i_out], bytes = layer_blob_bytes_[(size_t) layer];
-    if (at == kNoComplement || complement_offsets_[i_in] != kNoComplement || at > complement_bytes_ ||
-        bytes > complement_bytes_ - at) return false;
+    if (complement_offsets_[i_in] != kNoComplement || place_host(at, bytes) == nullptr) return false;
     // #2134: a Foresight slot may be copying out of `out`'s place right now; it is dropped (never served) before the place is rewritten
     ForesightSwap* fs = fs_swap_.load(std::memory_order_acquire);
     if (fs != nullptr) fs->hold(layer, (int32_t) out);
-    std::memcpy((uint8_t*) complement_host_ + (size_t) at, src, (size_t) bytes);
+    std::memcpy(place_host(at, bytes), src, (size_t) bytes);
     const bool moved = detail::exchange_cache_complement(complement_offsets_, i_out, i_in);
     if (fs != nullptr) fs->unhold(layer, (int32_t) out);
     if (!moved) return false;
@@ -5210,9 +5419,7 @@ void FileExpertSource::commit_copies() {
     for (const Exchange& x : staged_) {
         const uint8_t* src = override_.empty() ? nullptr : override_[x.out];
         const uint64_t at = complement_offsets_[x.in];
-        if (src != nullptr && at != kNoComplement && at <= complement_bytes_ && x.bytes <= complement_bytes_ - at &&
-            complement_host_ != nullptr)
-            std::memcpy((uint8_t*) complement_host_ + (size_t) at, src, (size_t) x.bytes);
+        if (uint8_t* dst = place_host(at, x.bytes); src != nullptr && dst != nullptr) std::memcpy(dst, src, (size_t) x.bytes);
     }
 }
 
@@ -5232,8 +5439,8 @@ int64_t FileExpertSource::commit_flip() {
         }
         const uint64_t at = complement_offsets_[x.in];
         // the same test as commit_copies: an exchange whose bytes were copied is the one that flips
-        if (src != nullptr && at != kNoComplement && at <= complement_bytes_ && x.bytes <= complement_bytes_ - at &&
-            complement_host_ != nullptr && detail::exchange_cache_complement(complement_offsets_, x.in, x.out))
+        if (src != nullptr && place_host(at, x.bytes) != nullptr &&
+            detail::exchange_cache_complement(complement_offsets_, x.in, x.out))
             ++n;
         override_[x.out] = nullptr;
     }
@@ -5332,7 +5539,7 @@ bool FileExpertSource::pinned(int64_t layer, int64_t expert) const {
     const size_t at_index = !soft_in_.empty() && soft_in_[index] != SIZE_MAX ? soft_in_[index] : index;
     if (at_index >= complement_offsets_.size() || complement_offsets_[at_index] == kNoComplement) return false;
     // a partial pin (CS-T): only the registered prefix
-    return !complement_partial_ ||
+    return !complement_partial_ || complement_offsets_[at_index] >= kKvPlaceBase ||
            complement_offsets_[at_index] + layer_blob_bytes_[(size_t) layer] <= complement_pin_limit_;
 }
 
@@ -5343,7 +5550,7 @@ const uint8_t* FileExpertSource::device_alias(int64_t layer, int64_t expert) con
     if (!soft_in_.empty() && soft_in_[index] != SIZE_MAX)   // soft_commit_exchanges: out is read from its exchange buffer
         return override_.empty() || override_[index] == nullptr || xstage_dev_ == nullptr
                    ? nullptr : xstage_dev_ + (size_t) (override_[index] - xstage_);
-    return complement_device_ + (size_t) complement_offsets_[index];
+    return place_device(complement_offsets_[index]);
 }
 
 bool FileExpertSource::pcie_layer(int64_t layer) const {

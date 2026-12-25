@@ -1035,6 +1035,29 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     return c.used;
 }
 
+std::vector<KvHostRun> qsa_kv_host_runs(const QsaState& st, const ModelGeometry& g) {
+    std::vector<KvHostRun> out;
+    if (st.kv_mode != 1 || st.host_cpu_base == nullptr || st.host_device_base == nullptr) return out;
+    const QsaShapes s = qsa_shapes(g);
+    const uint64_t rows = (uint64_t) s.n_head_kv * (uint64_t) s.page_size;
+    auto add = [&](const void* dev, uint64_t row_bytes) {
+        if (dev == nullptr) return;
+        KvHostRun r;
+        r.dev = (const uint8_t*) dev;
+        r.cpu = st.host_cpu_base + (r.dev - st.host_device_base);
+        r.page_bytes = rows * row_bytes;
+        r.bytes = (uint64_t) st.n_pages * r.page_bytes;
+        r.page_cells = s.page_size;
+        out.push_back(r);
+    };
+    const uint64_t q4 = strata::kernels::kv_q4_bytes_per_head((int) s.head_dim);
+    if (st.kv_hybrid) { add(st.host.k_q, (uint64_t) s.head_dim); add(st.host.v_q4, q4); }
+    else if (st.kv_q4) { add(st.host.k_q4, q4); add(st.host.v_q4, q4); }
+    else if (st.kv_int8) { add(st.host.k_q, (uint64_t) s.head_dim); add(st.host.v_q, (uint64_t) s.head_dim); }
+    else { add(st.host.k_pool, (uint64_t) s.head_dim * 2); add(st.host.v_pool, (uint64_t) s.head_dim * 2); }
+    return out;
+}
+
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     const QsaShapes s = qsa_shapes(g);
     cudaStream_t cs = (cudaStream_t) stream;
