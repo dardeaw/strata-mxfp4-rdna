@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Mistral 5 NemoChonk Nano
+- **The INT8 prompt kernels now also have an RDNA3 / RDNA3.5 version** (experts
+  and trunk; `NCX_GRP_I8=3`, `NCX_TRUNK_I8=1` with `NCX_WMMA_GEMM=1`). RDNA3 has
+  no FP8 matrix instruction, so INT8 is the fast path there. **Not yet run on an
+  RDNA3 card:** it compiles for gfx1100 / gfx1101, and an emulation of the RDNA3
+  data layout on an RX 9070 gives the same text as the RDNA4 kernels. Without
+  these settings RDNA3 keeps the FP16 kernels.
+- `NCX_GRP_FP8` and `NCX_EXPERT_IU4` are ignored with a message on cards other
+  than RDNA4. Their kernels are empty there, so the output would have been wrong.
+
 ### Qwen3.8-Flash-Next
 - **A long context no longer slows down short prompts as much.** With
   `--kv-resident` the K/V of the whole `--max-context` is page-locked at the

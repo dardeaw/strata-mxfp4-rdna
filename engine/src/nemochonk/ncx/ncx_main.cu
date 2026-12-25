@@ -998,6 +998,19 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         ncx_mem_info(&fb0, &tb0);
         if (!arch_ready) { ncx::detect_arch(0, arch); acfg = ncx::arch_table(arch.cls); ncx::arch_vram_rules(acfg, arch); ncx::arch_apply_env(acfg);
 #if defined(STRATA_USE_HIP)
+            if (arch.cls != ncx::ArchClass::RDNA4) {  // kernels with a gfx12 body only: an empty kernel would leave stale output, so these switches are dropped here
+                auto set_env = [](const char* k, const char* v) {
+#if defined(_WIN32)
+                    _putenv_s(k, v);
+#else
+                    setenv(k, v, 1);
+#endif
+                };
+                for (const char* v : {"NCX_GRP_FP8", "NCX_EXPERT_IU4"})
+                    if (std::getenv(v)) { std::fprintf(stderr, "[ncx] %s needs an RDNA4 card: ignored\n", v); set_env(v, ""); }
+                const char* gv = std::getenv("NCX_GEMM_V");
+                if (!gv || std::atoi(gv) != 7) set_env("NCX_GEMM_V", "7");  // the INT8 trunk kernel with a gfx11 body that fits its registers
+            }
             if (arch.cls == ncx::ArchClass::RDNA4) {  // RX 9070 measured (2026-12-21): pool prefill chunk 4096 + heat admission are worth ~2x pp vs the HIP defaults (1316 -> 2400+ tok/s at pp8192)
                 if (!std::getenv("NCX_PP_CHUNK")) pp_max = 4096;
                 if (!std::getenv("NCX_POOL_HEAT")) pool_heat = true;
@@ -1067,11 +1080,12 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     emb_row_bytes = (size_t)ncx::matrix_bytes(embed_t->code, 1, H);
     emb_host.assign(pack.ptr(*embed_t), pack.ptr(*embed_t) + embed_t->bytes);  // the embedding table stays in RAM (rows are gathered per token)
     {
-        // needs the compact INT8 expert kernels (NCX_GRP_I8=3) of the RDNA4 path
+        // needs the compact INT8 expert kernels (NCX_GRP_I8=3) 
         const char* gi = std::getenv("NCX_GRP_I8");
         const char* iu4 = std::getenv("NCX_EXPERT_IU4");
         const char* sv = std::getenv("NCX_PP_SUPER");
-        const bool ok = arch.cls == ncx::ArchClass::RDNA4 && gi && (std::atoi(gi) & 3) == 3 && !(iu4 && std::atoi(iu4) != 0) && !std::getenv("NCX_I8_W1");
+        const bool i8_card = arch.cls == ncx::ArchClass::RDNA4 || arch.cls == ncx::ArchClass::RDNA3 || arch.cls == ncx::ArchClass::RDNA35;
+        const bool ok = i8_card && gi && (std::atoi(gi) & 3) == 3 && !(iu4 && std::atoi(iu4) != 0) && !std::getenv("NCX_I8_W1");
         ncx::g_xbig = ok && !std::getenv("NCX_NO_XBIG");
         pp_super = ncx::g_xbig ? std::max(1, sv ? std::atoi(sv) : 8) : 1;
     }

@@ -99,10 +99,10 @@ __global__ void __launch_bounds__(256) k_gemm_q8_w(const int8_t* __restrict__ q,
 #endif
 }
 
-// ---- gfx1201 INT8 WMMA trunk GEMM (NCX_TRUNK_I8=1) ----
+// ---- INT8 WMMA trunk GEMM (NCX_TRUNK_I8=1); gfx11 has NCX_GEMM_V=6 and 7 only ----
 // Uses native __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12 (2x throughput vs f16 WMMA),
 // single-buffered 128-token tile (each weight read ONCE and reused across all 8 token tiles!).
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+#if defined(NCX_I8_WMMA)
 typedef int32_t ncx_i8_v2i __attribute__((ext_vector_type(2)));
 typedef int32_t ncx_i8_v8i __attribute__((ext_vector_type(8)));
 #endif
@@ -110,7 +110,7 @@ typedef int32_t ncx_i8_v8i __attribute__((ext_vector_type(8)));
 // One wave owns one 128-block (lane l: elements 4l .. 4l+3): the transform runs in registers, no LDS and no barriers. Same butterfly order as fwht128_smem, so the same bits.
 __global__ void __launch_bounds__(256) k_xprep_i8(const __nv_bfloat16* __restrict__ x, int K, int fwht,
                                                     int8_t* __restrict__ xq, float* __restrict__ xsc) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+#if defined(NCX_I8_WMMA)
     const int lane = threadIdx.x & 31, m = blockIdx.y, cb = blockIdx.x * 8 + (threadIdx.x >> 5);
     if (cb * 128 >= K) return;
     const size_t at = (size_t)m * K + cb * 128 + lane * 4;
@@ -502,7 +502,7 @@ template <typename OutT, int MT>
 __global__ void __launch_bounds__(512) k_gemm_q8_i8_v6(const int8_t* __restrict__ q, const float* __restrict__ sc,
                                                         const int8_t* __restrict__ xq, const float* __restrict__ xsc,
                                                         int M, int N, int K, OutT* __restrict__ y) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+#if defined(NCX_I8_WMMA)
     constexpr int NW = 16 * 64 / MT, NR = 16 * NW, NL = MT / 64;  // warps over the weight rows, rows per block, activation rows staged per thread
     __shared__ __align__(16) int8_t xs[2][MT][144];
     __shared__ float xss[2][MT];
@@ -558,23 +558,32 @@ __global__ void __launch_bounds__(512) k_gemm_q8_i8_v6(const int8_t* __restrict_
             #pragma unroll
             for (int g = 0; g < 2; ++g) {
                 const float wsg = g ? ws.y : ws.x;
-                ncx_i8_v2i b0 = {(int32_t)w[2 * g].x, (int32_t)w[2 * g].y}, b1 = {(int32_t)w[2 * g].z, (int32_t)w[2 * g].w};
-                ncx_i8_v2i b2 = {(int32_t)w[2 * g + 1].x, (int32_t)w[2 * g + 1].y}, b3 = {(int32_t)w[2 * g + 1].z, (int32_t)w[2 * g + 1].w};
+                const ncx_i8_v2i d0 = {(int32_t)w[2 * g].x, (int32_t)w[2 * g].y}, d1 = {(int32_t)w[2 * g].z, (int32_t)w[2 * g].w};
+                const ncx_i8_v2i d2 = {(int32_t)w[2 * g + 1].x, (int32_t)w[2 * g + 1].y}, d3 = {(int32_t)w[2 * g + 1].z, (int32_t)w[2 * g + 1].w};
+                const ncx_i8_frag b0 = ncx_i8_b(d0, hh), b1 = ncx_i8_b(d1, hh), b2 = ncx_i8_b(d2, hh), b3 = ncx_i8_b(d3, hh);
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     XB_FENCE();
+#if defined(NCX_I8_G11)
+                    // the k order of ncx_i8_b: the 8 columns of half 0, then those of half 1 (16 further on)
+                    const uint4* xp = reinterpret_cast<const uint4*>(&xs[cur][m_off + 16 * j + n][g * 64]);
+                    const uint4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
+                    const ncx_i8_frag a0 = {(int32_t)x0.x, (int32_t)x0.y, (int32_t)x1.x, (int32_t)x1.y}, a1 = {(int32_t)x0.z, (int32_t)x0.w, (int32_t)x1.z, (int32_t)x1.w};
+                    const ncx_i8_frag a2 = {(int32_t)x2.x, (int32_t)x2.y, (int32_t)x3.x, (int32_t)x3.y}, a3 = {(int32_t)x2.z, (int32_t)x2.w, (int32_t)x3.z, (int32_t)x3.w};
+#else
                     const int8_t* xp0 = &xs[cur][m_off + 16 * j + n][g * 64 + 16 * hh];
                     const uint4 x0 = *reinterpret_cast<const uint4*>(xp0);
                     const uint4 x1 = *reinterpret_cast<const uint4*>(xp0 + 32);
                     ncx_i8_v2i a0 = {(int32_t)x0.x, (int32_t)x0.y}, a1 = {(int32_t)x0.z, (int32_t)x0.w};
                     ncx_i8_v2i a2 = {(int32_t)x1.x, (int32_t)x1.y}, a3 = {(int32_t)x1.z, (int32_t)x1.w};
+#endif
                     ncx_i8_v8i ia = {0, 0, 0, 0, 0, 0, 0, 0};
-                    ia = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, true, b0, ia, false);
-                    ia = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1, true, b1, ia, false);
-                    ia = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a2, true, b2, ia, false);
-                    ia = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a3, true, b3, ia, false);
+                    ia = ncx_i8_wmma(a0, b0, ia);
+                    ia = ncx_i8_wmma(a1, b1, ia);
+                    ia = ncx_i8_wmma(a2, b2, ia);
+                    ia = ncx_i8_wmma(a3, b3, ia);
                     #pragma unroll
-                    for (int i = 0; i < 8; ++i) acc[j][i] = fmaf((float)ia[i], wsg * xss[cur][m_off + 16 * j + 8 * hh + i], acc[j][i]);
+                    for (int i = 0; i < 8; ++i) acc[j][i] = fmaf((float)ia[i], wsg * xss[cur][m_off + 16 * j + ncx_i8_tok(i, hh)], acc[j][i]);
                 }
             }
         }
@@ -590,7 +599,7 @@ __global__ void __launch_bounds__(512) k_gemm_q8_i8_v6(const int8_t* __restrict_
     for (int j = 0; j < 4; ++j) {
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const int m = m0 + m_off + 16 * j + 8 * hh + i;
+            const int m = m0 + m_off + 16 * j + ncx_i8_tok(i, hh);
             if (m < M) y[(size_t)m * N + r0 + n] = cvt_out<OutT>(acc[j][i]);
         }
     }

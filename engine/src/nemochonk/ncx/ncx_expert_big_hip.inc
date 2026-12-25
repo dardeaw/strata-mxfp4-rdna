@@ -1,4 +1,4 @@
-// ncx_expert_big_hip.inc - gfx12 INT8 WMMA experts for big prefill groups (NCX_GRP_I8=3).
+// ncx_expert_big_hip.inc - gfx12 / gfx11 INT8 WMMA experts for big prefill groups (NCX_GRP_I8=3).
 //   k_xb_w1a   w1 (4096 x 768) for up to 16 * NT pairs of one expert, then the clamped relu^2, the optional FWHT and the int8 quantisation of the
 //              activation, all in the same work group: the 16 KiB of float hidden state per pair never leave the registers / LDS.
 //   k_xb_w2    w2 (768 x 4096) on those int8 activations.
@@ -12,7 +12,7 @@
 #ifndef XB_NT
 #define XB_NT 4  // 16-pair tiles per work item: 8 needs more registers than it saves weight reads (fewer groups in flight)
 #endif
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+#if defined(NCX_I8_WMMA)
 template <int M> __device__ __forceinline__ float xb_xor16(float v) {  // value of lane ^ M inside the 16-lane row
     constexpr uint32_t lo = M == 1 ? 0x67452301u : M == 2 ? 0x54761032u : M == 4 ? 0x32107654u : 0xFEDCBA98u;
     constexpr uint32_t hi = M == 1 ? 0xEFCDAB89u : M == 2 ? 0xDCFE98BAu : M == 4 ? 0xBA98FEDCu : 0x76543210u;
@@ -69,7 +69,7 @@ __device__ __forceinline__ uint4 xb_perm(uint4 v) {
 // the whole step accumulates in int32 and is converted once. Every intermediate of the float version is exact as well (< 24 bits), so both round identically.
 template <bool MX, int NT> __device__ __forceinline__ void xb_step(int code, const XbW& w, const uint2* __restrict__ s_e8p, const int8_t (*xs)[144], const float* xss, int cnt, int n, int hh,
                                                                    ncx_f8 (&acc)[NT]) {
-    ncx_gi8_v2i b0[4], b1[4];
+    ncx_gi8_v2i d0[4], d1[4];
     float wsc = 0.f;
     bool slow = false;
     if constexpr (MX) {
@@ -82,8 +82,8 @@ template <bool MX, int NT> __device__ __forceinline__ void xb_step(int code, con
         for (int tp = 0; tp < 4; ++tp) {
             const XbTab t = xb_tab(slow ? 0u : e[tp] - mn);
             const uint32_t a0 = w.aa[2 * tp], a1 = w.aa[2 * tp + 1];
-            b0[tp][0] = (int32_t)xb_dec4(a0, t); b0[tp][1] = (int32_t)xb_dec4(a0 >> 4, t);
-            b1[tp][0] = (int32_t)xb_dec4(a1, t); b1[tp][1] = (int32_t)xb_dec4(a1 >> 4, t);
+            d0[tp][0] = (int32_t)xb_dec4(a0, t); d0[tp][1] = (int32_t)xb_dec4(a0 >> 4, t);
+            d1[tp][0] = (int32_t)xb_dec4(a1, t); d1[tp][1] = (int32_t)xb_dec4(a1 >> 4, t);
         }
     } else {
         #pragma unroll
@@ -96,11 +96,14 @@ template <bool MX, int NT> __device__ __forceinline__ void xb_step(int code, con
                 r0.b = t0.x; r0.c = t0.y; r1.b = t1.x; r1.c = t1.y;
             } else { r0.b = w.bb[2 * tp]; r1.b = w.bb[2 * tp + 1]; }
             float w0, w1;
-            sb_decode8_i8(code, r0, b0[tp], w0);
-            sb_decode8_i8(code, r1, b1[tp], w1);
+            sb_decode8_i8(code, r0, d0[tp], w0);
+            sb_decode8_i8(code, r1, d1[tp], w1);
             if (tp == 0) wsc = w0;
         }
     }
+    ncx_i8_frag b0[4], b1[4];
+    #pragma unroll
+    for (int tp = 0; tp < 4; ++tp) { b0[tp] = ncx_i8_b(d0[tp], hh); b1[tp] = ncx_i8_b(d1[tp], hh); }
     if constexpr (MX) if (slow) {
         #pragma unroll
         for (int pt = 0; pt < NT; ++pt) {
@@ -110,7 +113,7 @@ template <bool MX, int NT> __device__ __forceinline__ void xb_step(int code, con
             #pragma unroll
             for (int tp = 0; tp < 4; ++tp) { XB_FENCE(); i8_pair_wmma_f32(xs, b0[tp], b1[tp], 0.5f * ue8m0_f((int)((w.bb[0] >> (8 * tp)) & 255u)), tp, pt, n, hh, f); }
             #pragma unroll
-            for (int i = 0; i < 8; ++i) acc[pt][i] = fmaf(f[i], xss[16 * pt + 8 * hh + i], acc[pt][i]);
+            for (int i = 0; i < 8; ++i) acc[pt][i] = fmaf(f[i], xss[16 * pt + ncx_i8_tok(i, hh)], acc[pt][i]);
         }
         return;
     }
@@ -122,7 +125,7 @@ template <bool MX, int NT> __device__ __forceinline__ void xb_step(int code, con
         #pragma unroll
         for (int tp = 0; tp < 4; ++tp) { XB_FENCE(); i8_pair_wmma_i32(xs, b0[tp], b1[tp], tp, pt, n, hh, ia); }
         #pragma unroll
-        for (int i = 0; i < 8; ++i) acc[pt][i] = fmaf((float)ia[i], wsc * xss[16 * pt + 8 * hh + i], acc[pt][i]);
+        for (int i = 0; i < 8; ++i) acc[pt][i] = fmaf((float)ia[i], wsc * xss[16 * pt + ncx_i8_tok(i, hh)], acc[pt][i]);
     }
 }
 #endif
@@ -134,7 +137,7 @@ template <bool MX, int NT>
 XB_VGPR __global__ void __launch_bounds__(512, 1) k_xb_w1a(const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e, const int* __restrict__ wl_s,
                                                    const int* __restrict__ wl_c, const int* __restrict__ ng, const int8_t* __restrict__ act8, const float* __restrict__ act_sc,
                                                    const uint8_t* __restrict__ e8p, int K10, int T_tok, float clamp_scale, int8_t* __restrict__ a8, float* __restrict__ asc) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+#if defined(NCX_I8_WMMA)
     constexpr int ROWS = 4096, COLS = 768, NSTEP = 6, NP = 16 * NT, NL = NT / 4;
     static_assert(NT >= 4 && NT % 4 == 0, "NT");
     __shared__ __align__(16) int8_t xs[2][NP][144];
@@ -208,7 +211,7 @@ XB_VGPR __global__ void __launch_bounds__(512, 1) k_xb_w1a(const ExpDesc* __rest
                 const float c = clamp_scale * tanhf(acc[p2 + q][i] * inv_clamp), r = c > 0.f ? c : 0.f;
                 float v = __fmul_rn(r, r);  // act_relu2(); the launcher checks that clamp_scale is a power of two, so the reciprocal is exact
                 if (fw) { v = xb_bfly<1>(v, n); v = xb_bfly<2>(v, n); v = xb_bfly<4>(v, n); v = xb_bfly<8>(v, n); }
-                bx[((q * 16 + 8 * hh + i) * 256) + warp * 16 + n] = v;
+                bx[((q * 16 + ncx_i8_tok(i, hh)) * 256) + warp * 16 + n] = v;
             }
         }
         __syncthreads();
@@ -262,7 +265,7 @@ template <bool MX, int NT>
 XB_VGPR __global__ void __launch_bounds__(512, 1) k_xb_w2(const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e, const int* __restrict__ wl_s,
                                                   const int* __restrict__ wl_c, const int* __restrict__ ng, const int8_t* __restrict__ a8, const float* __restrict__ asc,
                                                   const uint8_t* __restrict__ e8p, float* __restrict__ y) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+#if defined(NCX_I8_WMMA)
     constexpr int ROWS = 768, COLS = 4096, NSTEP = 32, NP = 16 * NT, NL = NT / 4;
     __shared__ __align__(16) int8_t xs[2][NP][144];
     __shared__ float xss[2][NP];
@@ -319,7 +322,7 @@ XB_VGPR __global__ void __launch_bounds__(512, 1) k_xb_w2(const ExpDesc* __restr
     for (int pt = 0; pt < NT; ++pt) {
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const int m = pt * 16 + 8 * hh + i;
+            const int m = pt * 16 + ncx_i8_tok(i, hh);
             if (m < cnt) y[(size_t)order[s0 + m] * ROWS + row] = acc[pt][i];
         }
     }
