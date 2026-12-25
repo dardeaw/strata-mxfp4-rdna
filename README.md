@@ -6,7 +6,7 @@ Branch of `strata-mxfp4-rdna` (`qwen4-35b-a3b`) rebased onto upstream **Strata `
 
 ## Performance
 
-RX 9070 16 GB, 262K context, `v0.8.1`, in tok/s. The fastest model in each row is bold.
+RX 9070 16 GB, 262K context, `v0.8.1` (Mistral 5 Nano text generation, concurrent requests and tool calls: `v0.8.2`), in tok/s. The fastest model in each row is bold.
 
 ### Prompt processing
 

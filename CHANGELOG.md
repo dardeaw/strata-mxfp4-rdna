@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## v0.8.2 — Mistral 5 Nano: MTP at Any Temperature and with Several Requests — 2026-12-25
+
+Release [`v0.8.2`](https://github.com/dardeaw/strata-mxfp4-rdna/releases/tag/v0.8.2).
+Source: `main` on top of v0.8.1. All numbers: RX 9070 16 GB (`gfx1201`).
 
 ### Mistral 5 Nano
 - **MTP drafts at any temperature.** Until now only requests at temperature 0
