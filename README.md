@@ -75,48 +75,59 @@ Measured with [`tools/bench_protocol.py`](tools/bench_protocol.py) on AMD Radeon
 --resident-budget-gib 48 --prefill auto:8192
 STRATA_UNBUFFERED_LOAD=1 STRATA_LEND_RESERVE=100
 STRATA_PREFILL_LAYER_MAJOR=1 STRATA_LM_HIP=1 STRATA_PREFILL_LM_TOKENS=32768
+STRATA_PREFILL_STREAM_MIN=8800
 ```
 
 The experts do not all fit in 64 GB RAM, so some are read from the SSD. `STRATA_UNBUFFERED_LOAD=1` keeps those reads out of the page cache: with cached reads Linux moves memory that the GPU is using, and the driver then stops the GPU, for up to 29 s in our runs. Prompts were measured up to 210K tokens: 250K does not fit this RAM.
 
-#### Prefill Ladder (`--parallel 1`, `--max-context 262144`, Cold context, unique nonce, `max_tokens=1`, one run)
+#### Prefill Ladder (`--parallel 1`, `--max-context 262144`, unique prompts after a warm-up prompt, `max_tokens=1`, 2K-16K median of 3 runs)
 
 | Target Tokens | Actual `prompt_n` | Prefill Speed | Wall Time |
 |---:|---:|---:|---:|
-| 2,048 | 2,050 | **274.0 tok/s** | 7.5 s |
-| 4,096 | 4,061 | **610.1 tok/s** | 6.7 s |
-| 8,192 | 8,238 | **1,124.9 tok/s** | 7.3 s |
-| 16,384 | 16,316 | **2,069.9 tok/s** | 7.9 s |
-| 32,768 | 32,580 | **2,214.6 tok/s** | 14.7 s |
-| 65,536 | 65,267 | **2,532.5 tok/s** | 25.8 s |
-| 131,072 | 130,459 | **2,583.7 tok/s** | 50.6 s |
-| 210,000 | 208,725 | **2,406.6 tok/s** | 86.9 s |
+| 2,048 | 2,054 | **310.4 tok/s** | 6.6 s |
+| 4,096 | 4,061 | **569.3 tok/s** | 7.2 s |
+| 8,192 | 8,243 | **1,222.8 tok/s** | 6.8 s |
+| 16,384 | 16,327 | **2,297.1 tok/s** | 7.1 s |
+| 32,768 | 32,606 | **2,712.8 tok/s** | 12.1 s |
+| 65,536 | 65,322 | **2,702.8 tok/s** | 24.2 s |
+| 131,072 | 130,568 | **2,611.0 tok/s** | 50.1 s |
+| 210,000 | 208,903 | **2,447.4 tok/s** | 85.5 s |
 
-A prompt of any length reads the experts it needs once, which takes about 7 s here, so short prompts are slow. The `v0.6.0` table was higher at 2K-32K (807 tok/s at 2K, 2,580 at 32K) and for decode; we could not reproduce it on this PC with the older engine build it had before either (441 tok/s at 2K, 1,775 at 32K, 2,165 at 128K).
+Short prompts wait for the SSD. About 10 GiB of the 59.8 GiB of experts fit neither in VRAM nor in RAM, and a prompt reads most of them once, at the 1.6 GB/s of this PC's SSD. With `--max-context 65536 --resident-budget-gib 52` only 4.9 GiB stay on the SSD (1.7 GB of RAM was left free, so this is the limit for 64 GB RAM):
+
+| Target Tokens | 262K context, 48 GiB | 64K context, 52 GiB |
+|---:|---:|---:|
+| 2,048 | 310.4 tok/s | **535.4 tok/s** |
+| 4,096 | 569.3 tok/s | **872.3 tok/s** |
+| 8,192 | 1,222.8 tok/s | **1,756.4 tok/s** |
+| 16,384 | 2,297.1 tok/s | **2,701.4 tok/s** |
+| 32,768 | **2,712.8 tok/s** | 2,580.8 tok/s |
+
+The first prompt after a start is slower still. We could not reproduce the higher `v0.6.0` table on this PC.
 
 #### Decode Scenarios (Cold KV, MTP `spec=4`, median of 3 runs)
 
 | Scenario | Temperature | Engine Speed | MTP Acceptance |
 |---|---:|---:|---:|
-| `prose` | 0.4 | **33.4 tok/s** | 46.8% |
-| `fib` | 0.4 | **60.8 tok/s** | 81.2% |
-| `json` | 0.0 | **49.0 tok/s** | 95.0% |
-| `code` | 0.0 | **83.4 tok/s** | 84.9% |
-| `repeat` | 0.0 | **57.1 tok/s** | 63.6% |
+| `prose` | 0.4 | **36.0 tok/s** | 49.0% |
+| `fib` | 0.4 | **62.5 tok/s** | 85.3% |
+| `json` | 0.0 | **54.1 tok/s** | 95.0% |
+| `code` | 0.0 | **85.0 tok/s** | 80.9% |
+| `repeat` | 0.0 | **48.7 tok/s** | 31.2% |
 
 #### 8-Task ReAct Agent Suite
 - Tool selection accuracy: **8/8 (100%)**
 - Decode throughput: **48.9 – 77.7 tok/s**
 - Five facts hidden in a 102,384-token prompt: **5/5** found
 
-#### 4-Way Concurrency Decode (`v0.6.0`, not measured again; `--parallel 4`, `--max-context 32768`, `max_tokens=128`, `temperature=0.0`)
+#### Concurrent requests (`--parallel 4`, `--max-context 32768`, coding prompts, temp 0, 384 tokens per stream, mean of 3 runs, wall clock including prefill)
 
-| Concurrency | Wall Time | Total Tokens | Aggregate Throughput | Avg Per-Stream Speed |
-|---:|---:|---:|---:|---:|
-| `c=1` | 2.38 s | 128 | **53.7 tok/s** | 89.8 tok/s |
-| `c=2` | 5.87 s | 256 | **43.6 tok/s** | 32.6 tok/s |
-| `c=3` | 7.77 s | 384 | **49.4 tok/s** | 24.2 tok/s |
-| `c=4` | 9.11 s | 512 | **56.2 tok/s** | 20.1 tok/s |
+| Requests | Aggregate | Slowest stream (decode) |
+|---:|---:|---:|
+| 1 | **64.0 tok/s** | 72.0 tok/s |
+| 2 | **65.6 tok/s** | 37.0 tok/s |
+| 3 | **80.8 tok/s** | 28.5 tok/s |
+| 4 | **82.3 tok/s** | 21.7 tok/s |
 
 ## NemoChonk-Nano-95B-A7B (Mistral 5 Nano): which model to download
 
