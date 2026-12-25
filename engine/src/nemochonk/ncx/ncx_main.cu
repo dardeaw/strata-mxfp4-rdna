@@ -370,7 +370,7 @@ struct Engine {
     bool kv_fit(int need);         // false: no room (kv_multi only)
     // ---- mixed batch (ncx_mux.inc): one decode step for several sequences. The router, the experts, the feed-forward and every projection of a mixer run on all rows at once;
     // the convolution + recurrence (GDP) and the K/V append + indexer + attention (DSA) run per sequence on its own state.
-    struct SeqG { bf16 *q = nullptr, *k = nullptr, *v = nullptr; float* ssm = nullptr; };
+    struct SeqG { bf16 *q = nullptr, *k = nullptr, *v = nullptr; float* ssm = nullptr; bf16 *q_hist = nullptr, *k_hist = nullptr, *v_hist = nullptr; float* ssm_hist = nullptr; };
     struct SeqD { bf16 *kc = nullptr, *vc = nullptr, *ikc = nullptr; };
     struct SeqState { std::vector<SeqG> g; std::vector<SeqD> d; int pos = 0; };  // by layer index
     struct MuxRun { SeqState* s; int row, t; };
@@ -937,6 +937,7 @@ struct Engine {
     } mtp;
     bool load_dmtp(const std::string& path);
     void mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* slot_off, bool commit);
+    void mtp_forward_mux(const int* tok, const bf16* hidden, int N, const std::vector<MuxRun>& mtp_runs, const bf16* slot_off);
     void argmax_rows(int n, int* out);
     int spec_generate(const std::vector<int>& prompt, int max_new, std::vector<int>& out, bool use_spec);
 
@@ -2385,10 +2386,11 @@ void Engine::run_gdp_mux(Layer& l, int T) {
     for (const MuxRun& r : *mux) {
         const SeqG& q = r.s->g[li];
         const size_t o = (size_t)r.row;
+        const bool rec = (r.t > 1 && r.t <= HIST_SLOTS && q.ssm_hist != nullptr);
         nc_gdp_conv1d_silu_qkv(d_gdp_q + o * DQ, d_gdp_qc + o * DQ, q.q, g.conv_w, DQ, d_gdp_k + o * DK, d_gdp_kc + o * DK, q.k, g.conv_w + (size_t)DQ * 4, DK, d_gdp_v + o * DV,
-                               d_gdp_vc + o * DV, q.v, g.conv_w + (size_t)(DQ + DK) * 4, DV, r.t, st, nullptr, nullptr, nullptr);
+                               d_gdp_vc + o * DV, q.v, g.conv_w + (size_t)(DQ + DK) * 4, DV, r.t, st, rec ? q.q_hist : nullptr, rec ? q.k_hist : nullptr, rec ? q.v_hist : nullptr);
         nc_gdp_recurrence(d_gdp_qc + o * DQ, d_gdp_kc + o * DK, d_gdp_vc + o * DV, d_gdp_decay + o * DD, d_gdp_beta + o * DB, g.A_log, g.dt_bias, q.ssm, d_gdp_o + o * DG, r.t,
-                          GDP_HEADS, GDP_QK, GDP_V, GDP_HH, -1e30f, st, nullptr, false, false);
+                          GDP_HEADS, GDP_QK, GDP_V, GDP_HH, -1e30f, st, rec ? q.ssm_hist : nullptr, false, false);
     }
     nc_gdp_o_norm_gated(d_gdp_o, d_gdp_gate, g.o_norm, d_gdp_onorm, T, GDP_HEADS, GDP_V, EPS, st);
 }

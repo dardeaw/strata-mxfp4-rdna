@@ -26,6 +26,15 @@ struct MuxSlot {                 // what a sequence needs on the GPU; slot 0 is 
     bool ready = false;
     std::vector<Engine::SeqG> g;
     NcRollbackDesc* d_rb = nullptr;
+    NcRollbackDesc* d_spec_rb = nullptr;
+    bool spec_hist_ready = false, spec_hist_failed = false;
+    std::array<double, 8> joint_chain{0.7, 0.5, 0.35, 0.25, 0.17, 0.12, 0.08, 0.05};
+    int joint_probe_every = 4, joint_skip_streak = 0;
+    static constexpr int kMuxMtpCap = 4096;
+    Engine::SeqD mtp_d;
+    bf16* mtp_h_prev = nullptr;
+    int mtp_pos = 0;
+    bool mtp_h_ready = false, mtp_alloc_done = false, mtp_alloc_failed = false;
     // position and K/V place while another slot is active
     int pos = 0, cap = 0;
     size_t blk = Engine::NO_BLK;
@@ -133,6 +142,85 @@ struct Mux {
     void flush() { if (!out.empty()) { std::fwrite(out.data(), 1, out.size(), stdout); std::fflush(stdout); out.clear(); } }
 
     // ---- slots ------------------------------------------------------------------------------------------------
+    bool ensure_mtp_slot(int i) {
+        MuxSlot& s = S[(size_t)i];
+        if (s.mtp_alloc_done) return !s.mtp_alloc_failed;
+        if (!e.mtp.loaded) { s.mtp_alloc_failed = true; s.mtp_alloc_done = true; return false; }
+        const size_t kc_b = (size_t)MuxSlot::kMuxMtpCap * ATT_HD * 2;
+        const size_t ik_b = (size_t)MuxSlot::kMuxMtpCap * IDX_HD * 2;
+        const size_t hp_b = (size_t)H * 2;
+        uint8_t* p = nullptr;
+        if (cudaMalloc(&p, kc_b * 2 + ik_b + hp_b + 1024) != cudaSuccess) {
+            (void)cudaGetLastError();
+            s.mtp_alloc_failed = true;
+            s.mtp_alloc_done = true;
+            return false;
+        }
+        auto take = [&](size_t b) { uint8_t* q = p; p += (b + 255) & ~(size_t)255; return q; };
+        s.mtp_d.kc = (bf16*)take(kc_b);
+        s.mtp_d.vc = (bf16*)take(kc_b);
+        s.mtp_d.ikc = (bf16*)take(ik_b);
+        s.mtp_h_prev = (bf16*)take(hp_b);
+        s.mtp_pos = 0;
+        s.mtp_h_ready = false;
+        s.mtp_alloc_done = true;
+        return true;
+    }
+
+    bool ensure_spec_hist(int i) {
+        MuxSlot& s = S[(size_t)i];
+        if (s.spec_hist_ready) return true;
+        if (s.spec_hist_failed) return false;
+        if (i == 0) {
+            if (!e.mtp.d_rb) { s.spec_hist_failed = true; return false; }
+            for (size_t k = 0; k < e.L.size(); ++k) {
+                if (e.L[k].mixer != 1) continue;
+                const Gdp& l = e.L[k].gdp;
+                if (!l.ssm_hist) { s.spec_hist_failed = true; return false; }
+                s.g[k].q_hist = l.q_hist;
+                s.g[k].k_hist = l.k_hist;
+                s.g[k].v_hist = l.v_hist;
+                s.g[k].ssm_hist = l.ssm_hist;
+            }
+            s.d_spec_rb = e.mtp.d_rb;
+            s.spec_hist_ready = true;
+            return true;
+        }
+        size_t per_conv = (size_t)HIST_SLOTS * (DQ + DK + DV) * 3 * 2 + 1024;
+        size_t per_ssm = (size_t)HIST_SLOTS * GDP_HEADS * GDP_V * GDP_QK * 4 + 256;
+        size_t n = 0;
+        for (auto& l : e.L) n += l.mixer == 1;
+        uint8_t* p = nullptr;
+        if (cudaMalloc(&p, (per_conv + per_ssm) * n + 256) != cudaSuccess) {
+            (void)cudaGetLastError();
+            s.spec_hist_failed = true;
+            return false;
+        }
+        std::vector<NcRollbackDesc> desc;
+        auto take = [&](size_t b) { uint8_t* q = p; p += (b + 255) & ~(size_t)255; return q; };
+        for (size_t k = 0; k < e.L.size(); ++k) {
+            if (e.L[k].mixer != 1) continue;
+            Engine::SeqG& g = s.g[k];
+            g.q_hist = (bf16*)take((size_t)HIST_SLOTS * DQ * 3 * 2);
+            g.k_hist = (bf16*)take((size_t)HIST_SLOTS * DK * 3 * 2);
+            g.v_hist = (bf16*)take((size_t)HIST_SLOTS * DV * 3 * 2);
+            g.ssm_hist = (float*)take((size_t)HIST_SLOTS * GDP_HEADS * GDP_V * GDP_QK * 4);
+            desc.push_back({g.q, g.q_hist, (unsigned long long)DQ * 3 * 2});
+            desc.push_back({g.k, g.k_hist, (unsigned long long)DK * 3 * 2});
+            desc.push_back({g.v, g.v_hist, (unsigned long long)DV * 3 * 2});
+            desc.push_back({g.ssm, g.ssm_hist, (unsigned long long)GDP_HEADS * GDP_V * GDP_QK * 4});
+        }
+        if (cudaMalloc(&s.d_spec_rb, desc.size() * sizeof(NcRollbackDesc)) != cudaSuccess) {
+            (void)cudaGetLastError();
+            s.spec_hist_failed = true;
+            return false;
+        }
+        CK(cudaMemcpy(s.d_spec_rb, desc.data(), desc.size() * sizeof(NcRollbackDesc), cudaMemcpyHostToDevice));
+        s.spec_hist_ready = true;
+        return true;
+    }
+
+
     int running() const { int n = 0; for (auto& s : S) n += s.req >= 0; return n; }
     bool slot_ready(int i) {
         MuxSlot& s = S[(size_t)i];
@@ -548,6 +636,8 @@ struct Mux {
             if (e.kv_multi && !e.kv_fit(want + 1)) { if (slot) drop_kv(); return false; }
         }
         s.req = id;
+        s.mtp_pos = 0;
+        s.mtp_h_ready = false;
         r.slot = slot;
         // the drafter: free when no running request holds its cells
         bool mtp_free = mtp_loaded && g_serve_spec && !img && !r.resumed;
@@ -703,12 +793,158 @@ struct Mux {
     }
     void decode(std::vector<int> ids) {
         if (ids.size() == 1) { decode_one(ids[0]); return; }
-        for (size_t i = 0; i < ids.size();) {  // room first: a request that has to wait is not in the step
+        static const bool mux_spec = [] {
+            const char* v = std::getenv("NCX_MUX_SPEC");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
+        }();
+        static const bool mux_joint = [] {
+            const char* v = std::getenv("NCX_MUX_JOINT_PLAN");
+            return v == nullptr || (v[0] != '\0' && v[0] != '0');
+        }();
+        static const bool use_joint_mtp = [] {
+            const char* v = std::getenv("NCX_MUX_JOINT_MTP");
+            return v == nullptr || (v[0] != '\0' && v[0] != '0');
+        }();
+        static const int max_mtp_lanes = std::getenv("NCX_JP_MAX_MTP_LANES") ? std::atoi(std::getenv("NCX_JP_MAX_MTP_LANES")) : 4;
+        static const double pass_base = std::getenv("NCX_JP_PASS_BASE") ? std::atof(std::getenv("NCX_JP_PASS_BASE")) : 26.0;
+        static const double pass_slope = std::getenv("NCX_JP_PASS_SLOPE") ? std::atof(std::getenv("NCX_JP_PASS_SLOPE")) : 3.2;
+        static const double draft_base = std::getenv("NCX_JP_DRAFT_BASE") ? std::atof(std::getenv("NCX_JP_DRAFT_BASE")) : 3.5;
+        static const double draft_slope = std::getenv("NCX_JP_DRAFT_SLOPE") ? std::atof(std::getenv("NCX_JP_DRAFT_SLOPE")) : 1.0;
+        auto pass_ms = [&](int rows) { return pass_base + pass_slope * (double)rows; };
+        auto draft_ms = [&](int lanes) { return lanes <= 0 ? 0.0 : draft_base + draft_slope * (double)lanes; };
+        auto exp_acc = [](float c) -> double {
+            const double cd = c;
+            if (cd >= 0.99) return 0.92;
+            if (cd >= 0.90) return 0.79;
+            return cd < 0.20 ? 0.10 : 0.20 + 0.40 * cd;
+        };
+
+        for (size_t i = 0; i < ids.size();) {
             activate(R.at(ids[i]).slot);
-            if (room(ids[i], 1)) ++i; else ids.erase(ids.begin() + (long)i);
+            if (room(ids[i], (mux_spec && (int)ids.size() <= max_mtp_lanes) ? MUX_MAX : 1)) ++i; else ids.erase(ids.begin() + (long)i);
         }
         if (ids.size() < 2) { if (!ids.empty()) decode_one(ids[0]); return; }
-        // the drafter's cells follow its (greedy) request, for when that is alone again
+
+        const int n = (int)ids.size();
+        std::vector<std::vector<int>> lane_drafts((size_t)n);
+        std::vector<int> extra((size_t)n, 0);
+        std::vector<int> mtp_lane_idx;
+        std::vector<int> mtp_toks;
+        std::vector<Engine::SeqState> mtp_st((size_t)n);
+        std::vector<Engine::MuxRun> mtp_runs;
+        if (mux_spec) {
+            const int spare = std::max(0, MUX_MAX - n);
+            std::vector<int> limits((size_t)n, 0);
+            std::vector<std::array<double, 8>> chains((size_t)n);
+            std::vector<int> mtp_draft_tok((size_t)n, -1);
+            std::vector<float> mtp_draft_prob((size_t)n, 0.0f);
+
+            // 1) ONE joint DMTP-5 pass across all ready greedy lanes (weights & 512 experts read once).
+            if (use_joint_mtp && e.mtp.loaded && spare > 0 && n <= max_mtp_lanes) {
+                for (int i = 0; i < n && (int)mtp_lane_idx.size() < 4; ++i) {
+                    MuxReq& r = R.at(ids[(size_t)i]);
+                    MuxSlot& s = S[(size_t)r.slot];
+                    if (r.temp > 0.f || !ensure_spec_hist(r.slot) || !ensure_mtp_slot(r.slot) || !s.mtp_h_ready) continue;
+                    if (s.mtp_pos + 1 >= MuxSlot::kMuxMtpCap) continue;
+                    const int row = (int)mtp_lane_idx.size();
+                    mtp_lane_idx.push_back(i);
+                    mtp_toks.push_back(r.next);
+                    CK(cudaMemcpyAsync(e.mtp.hid4 + (size_t)row * H, s.mtp_h_prev, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+                    mtp_st[(size_t)i].d.resize(1);
+                    mtp_st[(size_t)i].d[0] = s.mtp_d;
+                    mtp_st[(size_t)i].pos = s.mtp_pos;
+                    mtp_runs.push_back({&mtp_st[(size_t)i], row, 1});
+                }
+                if (!mtp_runs.empty()) {
+                    const int mN = (int)mtp_runs.size();
+                    e.mtp_forward_mux(mtp_toks.data(), e.mtp.hid4, mN, mtp_runs, nullptr);
+                    nc_bf16_linear_f32(e.cb, e.mtp.out, e.mtp.head, e.mtp.d_lg, mN, 32768, H, e.st);
+                    ncx::launch_top8_softmax(e.mtp.d_lg, mN, 32768, e.mtp.d_tp, e.mtp.d_tv, e.mtp.d_pm, e.st);
+                    CK(cudaMemcpyAsync(e.mtp.h_tp, e.mtp.d_tp, (size_t)mN * 8 * 4, cudaMemcpyDeviceToHost, e.st));
+                    CK(cudaMemcpyAsync(e.mtp.h_pm, e.mtp.d_pm, (size_t)mN * 4, cudaMemcpyDeviceToHost, e.st));
+                    CK(cudaStreamSynchronize(e.st));
+                    for (int row = 0; row < mN; ++row) {
+                        const int i = mtp_lane_idx[(size_t)row];
+                        MuxSlot& s = S[(size_t)R.at(ids[(size_t)i]).slot];
+                        s.mtp_pos += 1;
+                        mtp_draft_tok[(size_t)i] = e.mtp.ids32k[(size_t)e.mtp.h_tp[row * 8]];
+                        mtp_draft_prob[(size_t)i] = e.mtp.h_pm[row];
+                    }
+                }
+            }
+
+            // 2) Per-lane candidate drafts: prefer LOOK (>=2 tokens), else joint DMTP-5 with real confidence.
+            for (int i = 0; i < n; ++i) {
+                MuxReq& r = R.at(ids[(size_t)i]);
+                MuxSlot& s = S[(size_t)r.slot];
+                if (r.temp > 0.f) continue;
+                if (n > max_mtp_lanes && !s.spec_hist_ready) continue;
+                if (!ensure_spec_hist(r.slot)) continue;
+                const int max_k = std::min({spare, HIST_SLOTS - 1, r.max_new - r.gen - 1, e.max_ctx - s.pos - 2});
+                if (max_k <= 0) continue;
+                int look_avail = 0;
+                std::vector<int> look_toks;
+                if (r.spec) {
+                    Spec2& sp = *r.spec;
+                    if (sp.H.empty() || sp.H.back() != r.next) sp.H.push_back(r.next);
+                    sp.look.sync(sp.H, sp.H.size() > 1 ? sp.H.size() - 2 : 0);
+                    const int at = sp.look.find(sp.H);
+                    if (at >= 0 && at + 1 < (int)sp.H.size()) {
+                        look_avail = std::min(max_k, (int)sp.H.size() - (at + 1));
+                        for (int j = 0; j < look_avail; ++j) look_toks.push_back(sp.H[(size_t)(at + 1 + j)]);
+                    }
+                }
+                if (look_avail >= 2) {
+                    lane_drafts[(size_t)i] = std::move(look_toks);
+                    limits[(size_t)i] = look_avail;
+                    double ch = 1.0;
+                    for (int j = 0; j < 8; ++j) {
+                        ch *= (j < look_avail ? 0.78 : 0.10);
+                        chains[(size_t)i][(size_t)j] = ch;
+                        s.joint_chain[(size_t)j] = 0.7 * s.joint_chain[(size_t)j] + 0.3 * ch;
+                    }
+                } else if (mtp_draft_tok[(size_t)i] >= 0) {
+                    lane_drafts[(size_t)i].push_back(mtp_draft_tok[(size_t)i]);
+                    limits[(size_t)i] = 1;
+                    const double p0 = exp_acc(mtp_draft_prob[(size_t)i]);
+                    chains[(size_t)i][0] = p0;
+                    for (int j = 1; j < 8; ++j) chains[(size_t)i][(size_t)j] = 0.0;
+                    s.joint_chain[0] = 0.7 * s.joint_chain[0] + 0.3 * p0;
+                }
+            }
+
+            // 3) PlanJointDrafts (MBufo Inkling v1.6.0): maximize expected tokens/ms across active lanes.
+            const int drafted = (int)mtp_runs.size();
+            if (mux_joint && spare > 0) {
+                std::vector<int> len((size_t)n, 0), best_len((size_t)n, 0);
+                int rows = n;
+                double tokens = (double)n;
+                double best_rate = tokens / (pass_ms(rows) + draft_ms(drafted));
+                while (rows < MUX_MAX) {
+                    int pick = n;
+                    double gain = 0.0;
+                    for (int i = 0; i < n; ++i) {
+                        if (len[(size_t)i] < limits[(size_t)i] && chains[(size_t)i][(size_t)len[(size_t)i]] > gain) {
+                            pick = i;
+                            gain = chains[(size_t)i][(size_t)len[(size_t)i]];
+                        }
+                    }
+                    if (pick == n) break;
+                    ++len[(size_t)pick];
+                    ++rows;
+                    tokens += gain;
+                    const double rate = tokens / (pass_ms(rows) + draft_ms(drafted));
+                    if (rate > best_rate) {
+                        best_rate = rate;
+                        best_len = len;
+                    }
+                }
+                extra = best_len;
+            } else if (spare > 0) {
+                for (int i = 0; i < n; ++i) extra[(size_t)i] = std::min(limits[(size_t)i], spare / n + (i < spare % n ? 1 : 0));
+            }
+        }
+
         for (int id : ids) {
             MuxReq& r = R.at(id);
             if (!r.mtp) continue;
@@ -717,52 +953,92 @@ struct Mux {
             mtp_kv_only(e, &r.next, e.mtp.h_prev, 1);
         }
         stash();
-        const int n = (int)ids.size();
         std::vector<Engine::SeqState> st((size_t)n);
         std::vector<Engine::MuxRun> runs;
         std::vector<int> toks;
+        std::vector<int> row0((size_t)n, 0);
         bool greedy = false;
         for (int i = 0; i < n; ++i) {
             const MuxSlot& s = S[(size_t)R.at(ids[(size_t)i]).slot];
             st[(size_t)i].g = s.g;
             st[(size_t)i].d = s.d;
             st[(size_t)i].pos = s.pos;
-            runs.push_back({&st[(size_t)i], i, 1});
+            row0[(size_t)i] = (int)toks.size();
+            const int nt = 1 + extra[(size_t)i];
+            runs.push_back({&st[(size_t)i], row0[(size_t)i], nt});
             toks.push_back(R.at(ids[(size_t)i]).next);
+            for (int j = 0; j < extra[(size_t)i]; ++j) toks.push_back(lane_drafts[(size_t)i][(size_t)j]);
             greedy |= R.at(ids[(size_t)i]).temp <= 0.f;
         }
+        const int total_rows = (int)toks.size();
         static const bool spec_cpu = std::getenv("NCX_SPEC_CPU") && std::atoi(std::getenv("NCX_SPEC_CPU")) != 0;
         const uint64_t h0 = e.tier.hits, m0 = e.tier.misses;
-        e.cpu_experts_on = cpu_base && (!greedy || spec_cpu);
+        e.cpu_experts_on = cpu_base && (!greedy || spec_cpu || total_rows == n);
         e.mux = &runs;
         const int pos_act = e.pos;
         e.pos = 0;
-        e.forward(toks.data(), n);
+        e.forward(toks.data(), total_rows);
         e.pos = pos_act;
         e.mux = nullptr;
         e.cpu_experts_on = cpu_base;
-        e.logits(0, n);
-        int am[8] = {};
-        for (int i = 0; i < n; ++i) if (R.at(ids[(size_t)i]).temp <= 0.f) nc_argmax_f32(e.d_logits + (size_t)i * VOCAB, VOCAB, e.d_amax_id + i, e.d_amax_val + i, e.st);
-        if (greedy) CK(cudaMemcpyAsync(am, e.d_amax_id, (size_t)n * 4, cudaMemcpyDeviceToHost, e.st));
+        e.logits(0, total_rows);
+        int am[MUX_MAX] = {};
+        for (int i = 0; i < n; ++i) {
+            if (R.at(ids[(size_t)i]).temp <= 0.f) {
+                const int nt = 1 + extra[(size_t)i];
+                for (int j = 0; j < nt; ++j) {
+                    const int ridx = row0[(size_t)i] + j;
+                    nc_argmax_f32(e.d_logits + (size_t)ridx * VOCAB, VOCAB, e.d_amax_id + ridx, e.d_amax_val + ridx, e.st);
+                }
+            }
+        }
+        if (greedy) CK(cudaMemcpyAsync(am, e.d_amax_id, (size_t)total_rows * 4, cudaMemcpyDeviceToHost, e.st));
         for (int i = 0; i < n; ++i)
-            if (R.at(ids[(size_t)i]).temp > 0.f) CK(cudaMemcpyAsync(rows.data() + (size_t)i * VOCAB, e.d_logits + (size_t)i * VOCAB, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost, e.st));
-        for (int i = 0; i < n; ++i)
-            if (R.at(ids[(size_t)i]).mtp) CK(cudaMemcpyAsync(e.mtp.h_prev, e.d_final_h + (size_t)i * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+            if (R.at(ids[(size_t)i]).temp > 0.f)
+                CK(cudaMemcpyAsync(rows.data() + (size_t)i * VOCAB, e.d_logits + (size_t)row0[(size_t)i] * VOCAB, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost, e.st));
+        for (int i = 0; i < n; ++i) {
+            MuxSlot& sl = S[(size_t)R.at(ids[(size_t)i]).slot];
+            if (R.at(ids[(size_t)i]).mtp) CK(cudaMemcpyAsync(e.mtp.h_prev, e.d_final_h + (size_t)row0[(size_t)i] * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+            if (mux_spec && n <= max_mtp_lanes && e.mtp.loaded && ensure_mtp_slot(R.at(ids[(size_t)i]).slot)) {
+                CK(cudaMemcpyAsync(sl.mtp_h_prev, e.d_final_h + (size_t)row0[(size_t)i] * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+                sl.mtp_h_ready = true;
+            }
+        }
         CK(cudaStreamSynchronize(e.st));
         const uint64_t dh = e.tier.hits - h0, dm = e.tier.misses - m0;
+        std::vector<std::vector<int>> emitted((size_t)n);
         for (int i = 0; i < n; ++i) {
             MuxReq& r = R.at(ids[(size_t)i]);
             MuxSlot& s = S[(size_t)r.slot];
-            s.conv.live.push_back(toks[(size_t)i]);
-            if (r.slot == act) ++e.pos;
-            ++s.pos;
+            const int k = extra[(size_t)i];
+            int n_acc = 0;
+            if (r.temp > 0.f) {
+                emitted[(size_t)i].push_back(mux_sample(rows.data() + (size_t)i * VOCAB, r.temp, r.top_p, r.min_p, r.top_k, r.rng));
+            } else {
+                while (n_acc < k && am[row0[(size_t)i] + n_acc] == lane_drafts[(size_t)i][(size_t)n_acc]) ++n_acc;
+                for (int j = 0; j <= n_acc; ++j) emitted[(size_t)i].push_back(am[row0[(size_t)i] + j]);
+                if (k > 0 && n_acc < k) {
+                    nc_rollback_copy(s.d_spec_rb, e.mtp.n_rb, n_acc, e.mtp.rb_max, e.st);
+                }
+            }
+            if (mux_spec && e.mtp.loaded && s.mtp_alloc_done && !s.mtp_alloc_failed && n_acc > 0) {
+                CK(cudaMemcpyAsync(s.mtp_h_prev, e.d_final_h + (size_t)(row0[(size_t)i] + n_acc) * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+                s.mtp_h_ready = true;
+            }
+            const int adv = 1 + n_acc;
+            for (int j = 0; j < adv; ++j) s.conv.live.push_back(toks[(size_t)(row0[(size_t)i] + j)]);
+            if (r.slot == act) e.pos += adv;
+            s.pos += adv;
             r.hits += dh / (uint64_t)n;
             r.looks += (dh + dm) / (uint64_t)n;
-            if (r.temp > 0.f) am[i] = mux_sample(rows.data() + (size_t)i * VOCAB, r.temp, r.top_p, r.min_p, r.top_k, r.rng);
-            if (r.spec) { r.spec->H.push_back(am[i]); r.spec->note_token(am[i], false); }
+            if (r.spec) {
+                for (int t : emitted[(size_t)i]) { r.spec->H.push_back(t); r.spec->note_token(t, false); }
+            }
         }
-        for (int i = 0; i < n; ++i) emit(ids[(size_t)i], am[i]);
+        if (mux_spec) CK(cudaStreamSynchronize(e.st));
+        for (int i = 0; i < n; ++i) {
+            for (int t : emitted[(size_t)i]) if (emit(ids[(size_t)i], t)) break;
+        }
     }
     // the last running request moves to the resident slot, so the expert cache is whole again
     void go_home(int id) {

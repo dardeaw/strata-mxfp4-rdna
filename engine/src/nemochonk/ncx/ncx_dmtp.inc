@@ -192,6 +192,70 @@ void Engine::mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* 
     if (commit) m.mpos += N;
 }
 
+// Joint DMTP-5 forward across N independent mux lanes: weights & 512 experts read ONCE per round.
+void Engine::mtp_forward_mux(const int* tok, const bf16* hidden, int N, const std::vector<MuxRun>& mtp_runs, const bf16* slot_off) {
+    Mtp& m = mtp;
+    Layer& l = m.l;
+    const int64_t NH = (int64_t)N * H;
+    static const int mtp_topk = std::getenv("NCX_MTP_TOPK") ? std::max(1, std::min(TOPK, std::atoi(std::getenv("NCX_MTP_TOPK")))) : TOPK;
+    embed_rows(tok, N);  // d_emb [N, H]
+    nc_rmsnorm_bf16(d_emb, m.norm_e, m.pe, N, H, EPS, st);
+    nc_rmsnorm_bf16(hidden, m.norm_h, m.ph, N, H, EPS, st);
+    nc_concat_bf16(m.pe, m.ph, m.pair, N, H, st);
+    qlin(m.linear, m.pair, N, m.u0);
+    if (slot_off) nc_add_bf16(m.u0, slot_off, m.u0, NH, st);
+    nc_rmsnorm_bf16(m.u0, l.attn_norm, d_normed, N, H, EPS, st);
+    // Joint DSA mixer: projections once for all N rows, KV append + attention per lane.
+    {
+        Dsa& ds = l.dsa;
+        qlin(ds.wq, d_normed, N, d_dsa_q);
+        nc_bf16_linear(cb, d_normed, ds.wk, d_dsa_k, N, ATT_HD, H, st);
+        nc_bf16_linear(cb, d_normed, ds.wv, d_dsa_v, N, ATT_HD, H, st);
+        nc_bf16_linear(cb, d_normed, ds.idx_wk, d_idx_k, N, IDX_HD, H, st);
+        nc_layernorm_bf16(d_idx_k, ds.kn_w, ds.kn_b, d_idx_kn, N, IDX_HD, DSA_EPS, st);
+        bool any_sparse = false;
+        for (const MuxRun& r : mtp_runs) any_sparse |= (r.s->pos + r.t > DSA_TOPK);
+        if (any_sparse) {
+            nc_bf16_linear(cb, d_normed, ds.idx_wp, d_idx_w, N, IDX_HEADS, H, st);
+            nc_layernorm_bf16(d_normed, ds.qn_w, ds.qn_b, d_idx_qin, N, H, DSA_EPS, st);
+            nc_bf16_linear(cb, d_idx_qin, ds.idx_wq_b, d_idx_q, N, IDX_HEADS * IDX_HD, H, st);
+        }
+        for (const MuxRun& r : mtp_runs) {
+            const SeqD& c = r.s->d[0];
+            const size_t o = (size_t)r.row;
+            const int p0 = r.s->pos;
+            nc_kv_cache_append(d_dsa_k + o * ATT_HD, d_dsa_v + o * ATT_HD, c.kc, c.vc, p0, r.t, ATT_HD, st, NcKvType::BF16);
+            nc_idx_k_cache_append(d_idx_kn + o * IDX_HD, c.ikc, p0, r.t, IDX_HD, st);
+            int32_t* sparse = nullptr;
+            if (p0 + r.t > DSA_TOPK) {
+                sparse = d_idx_topk + o * DSA_TOPK;
+                const bool det = p0 + r.t <= 8192;
+                nc_dsa_indexer_topk(d_idx_q + o * IDX_HEADS * IDX_HD, d_idx_w + o * IDX_HEADS, c.ikc, d_idx_scores, sparse, p0, r.t, IDX_HEADS, IDX_HD, DSA_TOPK, st, d_idx_topk_scratch,
+                                    nc_device_sm_version(0) >= 80, det);
+                if (det) ncx::launch_topk_det(d_idx_scores, p0 + r.t, sparse, p0, r.t, DSA_TOPK, st);
+                else ncx::launch_sort_topk_rows(sparse, r.t, DSA_TOPK, st);
+            }
+            nc_mqa_attention(d_dsa_q + o * ATT_HEADS * ATT_HD, c.kc, c.vc, sparse, DSA_TOPK, d_dsa_o + o * ATT_HEADS * ATT_HD, d_split_o, d_split_ml, p0, r.t, ATT_HEADS, ATT_HD, st, nullptr,
+                             NcKvType::BF16, nc_device_sm_version(0) >= 80);
+        }
+        qlin(ds.wo, d_dsa_o, N, d_mixer);
+    }
+    nc_rmsnorm_bf16(m.u0, l.sc_norm, d_shortcut, N, H, EPS, st);
+    nc_add_bf16(m.u0, d_mixer, m.u1, NH, st);
+    nc_rmsnorm_bf16(m.u1, l.ffn_norm, d_ffn_in, N, H, EPS, st);
+    nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, N, NEXP, H, st);
+    nc_moe_router_topk(d_router, l.router_bias, d_topk_ids, d_topk_wts, N, NEXP, mtp_topk, ROUTED_SCALE, true, st);
+    nc_bf16_linear(cb, d_shortcut, l.down, d_latent, N, LAT, H, st);
+    ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, N, mtp_topk, CLAMP, d_e8p, xs, d_zroute, st);
+    nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, N, LAT, EPS, st);
+    nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, N, H, LAT, st);
+    qlin(l.sh_w1, d_ffn_in, N, d_shared_inter);
+    qlin_act(l.sh_w2, d_shared_inter, N, d_shared_out);
+    nc_add_bf16(d_routed_out, d_shared_out, d_ffn_out, NH, st);
+    nc_add_bf16(m.u1, d_ffn_out, m.u0, NH, st);
+    nc_rmsnorm_bf16(m.u0, m.norm_out, m.out, N, H, EPS, st);
+}
+
 void Engine::argmax_rows(int n, int* out) {
     for (int i = 0; i < n; ++i) nc_argmax_f32(d_logits + (size_t)i * VOCAB, VOCAB, d_amax_id + i, d_amax_val + i, st);
     int32_t r[8] = {};
