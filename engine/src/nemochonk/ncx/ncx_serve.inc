@@ -25,6 +25,12 @@ struct NcxCkpt {
     // checkpoint only needs the hidden of its last token. mtp_ok == the MTP cells cover exactly [0, toks.size()-1) when it was saved.
     bool mtp_ok = false;
     std::vector<uint16_t> hprev;
+    // Image prompts: the expanded [IMG] grid tokens do not describe the image, so a checkpoint taken from
+    // an image request is reusable only by a request whose encoded image embeddings hash to the same
+    // signature (measured on .67: a session with one old image in its history re-encodes it every turn,
+    // and barring checkpoints for image requests made prefix reuse impossible for the whole session).
+    uint64_t img_sig = 0;
+    bool with_img = false;
 };
 
 static size_t ncx_ckpt_layer_bytes() { return (size_t)(DQ + DK + DV) * 3 * 2 + (size_t)GDP_HEADS * GDP_V * GDP_QK * 4; }
@@ -162,10 +168,16 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (ncx_lcp(cks[i].toks, live, cks[i].toks.size()) < cks[i].toks.size()) cks.erase(cks.begin() + (long)i); else ++i;
         }
     };
-    bool cur_img = false;  // the running request carries images: no checkpoints (token ids do not describe its KV)
+    bool cur_img = false;  // the running request carries images
+    uint64_t cur_img_sig = 0;  // FNV-1a over this request's encoded image embeddings (0 = no image)
+    auto img_signature = [](const std::vector<uint16_t>& emb) {
+        uint64_t h = 1469598103934665603ull;
+        for (uint16_t v : emb) { h ^= (uint64_t)v; h *= 1099511628211ull; }
+        return h;
+    };
     auto add_ckpt = [&]() {
-        if (!prefix_cache || cur_img || e.pos < 16 || live.size() < (size_t)e.pos) return;
-        for (auto& c : cks) if (c.toks.size() == (size_t)e.pos && ncx_lcp(c.toks, live, c.toks.size()) == c.toks.size()) { c.used = ++clock; return; }
+        if (!prefix_cache || e.pos < 16 || live.size() < (size_t)e.pos) return;
+        for (auto& c : cks) if (c.toks.size() == (size_t)e.pos && c.with_img == cur_img && c.img_sig == cur_img_sig && ncx_lcp(c.toks, live, c.toks.size()) == c.toks.size()) { c.used = ++clock; return; }
         if ((int)cks.size() >= max_ckpts) {
             size_t v = 0;
             for (size_t i = 1; i < cks.size(); ++i) if (cks[i].used < cks[v].used) v = i;
@@ -174,6 +186,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         NcxCkpt c;
         c.toks.assign(live.begin(), live.begin() + e.pos);
         ncx_ckpt_save(e, c);
+        c.with_img = cur_img;
+        c.img_sig = cur_img ? cur_img_sig : 0;
         c.used = ++clock;
         cks.push_back(std::move(c));
     };
@@ -244,6 +258,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         const NcxCkpt* best = nullptr;
         const bool has_img = !image_paths.empty();
         cur_img = has_img;
+        cur_img_sig = 0;
         e.img_active = false;
         if (has_img) {
             // vision: every image -> merged-grid embeddings, concatenated in the order of the [IMG] (id 10) placeholders of the prompt
@@ -289,13 +304,15 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             e.img_count = total;
             e.img_next = 0;
             e.img_active = true;
-            cks.clear();   // the KV of an image prompt is not described by token ids alone
-            live.clear();
+            cur_img_sig = img_signature(e.img_emb);
+            // checkpoints kept: an image checkpoint resumes only for a request with the same signature
         }
-        if (prefix_cache && !has_img) {
+        if (prefix_cache) {
             for (auto& c : cks) {
                 const size_t pc = c.toks.size();
                 if (pc >= ids.size()) continue;
+                if (c.with_img != has_img) continue;  // an image checkpoint's KV holds image rows only this request's images can reproduce
+                if (has_img && c.img_sig != cur_img_sig) continue;
                 if (ncx_lcp(c.toks, ids, pc) < pc) continue;
                 if (!best || pc > best->toks.size()) best = &c;
             }
@@ -307,6 +324,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (!best->mtp_ok) mtp_live = false;
             have_prev = true;
             ncx_ckpt_restore(e, *best);
+            if (has_img) {  // forward() consumes one embedding row per [IMG] token; skip the rows the forwarded prefix already used
+                size_t seen10 = 0;
+                for (int t : best->toks) seen10 += (t == 10);
+                e.img_next = seen10;
+            }
             reused = (int)best->toks.size();
             const_cast<NcxCkpt*>(best)->used = ++clock;
             live.resize((size_t)reused);  // KV beyond the resume point is about to be overwritten
@@ -316,7 +338,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             e.reset();
             e.mtp.mpos = 0;
             live.clear();
-            cks.clear();
+            // keep the checkpoints: ones that are also a prefix of this prompt are still valid once this
+            // request's KV is in place (shared system/tools head); prune() after the prefill drops the rest.
         }
         live.insert(live.end(), ids.begin() + reused, ids.end());
         // ---- prefill ----
@@ -327,10 +350,14 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         const int ppc = has_img ? tmax : e.pp_begin(n - o, tmax);  // sp-pp-pool: keep big prefill chunks even with DMTP5 live (mtp_kv_only sliced to tmax below)
         while (o < n) {
             int T = std::min(ppc, n - o);
-            const int align = ppc > 4096 ? 32768 : 4096;  // a super chunk stops only at the mid-prefill checkpoints
+            const int align = 4096;  // chunks stop at every checkpoint position (4096 grid + the tail checkpoint below)
             const int to4k = align - (o % align);
             if (to4k < T) T = to4k;
             if (ppc > tmax && T <= 8 && o + T < n) T = std::min(n - o, 9);  // never a decode-sized chunk in the middle of a borrowed prefill (it would end the borrow)
+            const int tail_ckpt = n - 8;  // reusable checkpoint 8 tokens before the prompt end: the last tokens are the
+            if (tail_ckpt > o && o + T > tail_ckpt) T = tail_ckpt - o;  // template suffix, whose tokenization shifts once this
+            // prompt is no longer the last turn (measured on .67: divergence begins 2 tokens before the end, so an
+            // end-of-prompt checkpoint is never a prefix of the next turn's prompt; the final 8 are re-forwarded)
             e.forward(ids.data() + o, T);
             if (mtp_live) {
                 Engine::Mtp& mm = e.mtp;
@@ -344,11 +371,12 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             }
             o += T;
             if (o == n) e.logits(T - 1, 1);
-            // Mid-prefill checkpoints every 32768 tokens: each save copies ~33 MiB of GDP state
-            // D2H and synchronizes, which at 4096-token intervals roughly halved measured
-            // prefill speed through the serve loop. The end-of-prompt checkpoint below (the one
-            // multi-turn prefix reuse actually needs) is unaffected.
-            if (o < n && o % 32768 == 0) { std::vector<int> save(live); live.resize((size_t)o); add_ckpt(); live = std::move(save); }
+            // Mid-prefill checkpoints every 4096 tokens plus one at n-8 (tail_ckpt): each save copies
+            // ~33 MiB of GDP state D2H and synchronizes. On the slow PCIe-bound prefill path a 4096-token
+            // chunk takes seconds, so the sync is noise there; the 32768 grid left most prompts with no
+            // checkpoint that is a prefix of the next turn (the end-of-prompt one includes the unstable
+            // template suffix), so prefix reuse never fired.
+            if (o < n && (o % 4096 == 0 || o == tail_ckpt)) { std::vector<int> save(live); live.resize((size_t)o); add_ckpt(); live = std::move(save); }
             const double nw = now_s();
             if (nw - last_pp > 0.25 || o == n) {
                 std::printf("PP %d %d %.2f %.2f\n", o, n, (nw - t0) * 1000.0, (o - reused) / std::max(1e-9, nw - t0));
@@ -365,6 +393,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             std::fflush(stdout);
             continue;
         }
+        prune();  // the KV now holds exactly `live`: drop checkpoints it overwrote (interleaved requests)
         add_ckpt();  // end of prompt
         if (max_new == 0) {
             std::printf("DONE 0 %d %.2f 0.00 length 0 0 %d %llu %llu\n", n, pp_ms, reused, (unsigned long long)(e.tier.hits - h0),
