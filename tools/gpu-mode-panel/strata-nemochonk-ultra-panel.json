@@ -1,0 +1,37 @@
+{
+ "exe": "/home/nobara-user/nemochonk-work/bin/strata-nemochonk",
+ "args": [
+  "--model",
+  "/home/nobara-user/nemochonk-work/models/packs/NemoChonk-Nano-95B-A7B-Ultra.strata",
+  "--ctx",
+  "262144",
+  "--vram-reserve-mib",
+  "1024",
+  "--spec",
+  "1",
+  "--parallel",
+  "4"
+ ],
+ "cwd": "/home/nobara-user/nemochonk-work/strata-mxfp4-rdna",
+ "tokenizer": "/home/nobara-user/nemochonk-work/tok-nemochonk",
+ "model_name": "nemochonk-nano-95b-a7b-preview",
+ "arch": "nemochonk",
+ "nemochonk_dmtp5": "/home/nobara-user/nemochonk-work/models/packs/NemoChonk-Nano-95B-A7B-DMTP5.strata",
+ "nemochonk_vision": "/home/nobara-user/nemochonk-work/models/packs/NemoChonk-Nano-95B-A7B-Vision.strata",
+ "nemochonk_vision_device": "cpu",
+ "api_key": "strata67",
+ "host": "0.0.0.0",
+ "port": 8081,
+ "backend": "hip",
+ "lib_dirs": [
+  "/opt/rocm/lib"
+ ],
+ "log": "/home/nobara-user/strata-prod-config/strata-nemochonk.log",
+ "env": {
+  "HIP_VISIBLE_DEVICES": "0"
+ },
+ "user_args": [
+  "--ram-gib",
+  "44"
+ ]
+}

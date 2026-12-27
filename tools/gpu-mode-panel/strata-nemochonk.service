@@ -1,0 +1,20 @@
+[Unit]
+Description=Strata NemoChonk-Nano-95B-A7B (Mistral 5) LLM server (:8081, 0.0.0.0)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/nobara-user/nemochonk-work/strata-mxfp4-rdna
+Environment=HOME=/home/nobara-user
+Environment=PYTHONPATH=/home/nobara-user/nemochonk-work/strata-mxfp4-rdna/terminal
+Environment=HIP_VISIBLE_DEVICES=0
+LimitMEMLOCK=infinity
+ExecStart=/usr/bin/python3 -m serve.server --engine strata --config /home/nobara-user/strata-prod-config/strata-nemochonk-ultra-panel.json --port 8081 --host 0.0.0.0
+KillSignal=SIGTERM
+TimeoutStopSec=120
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
