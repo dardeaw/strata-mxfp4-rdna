@@ -1,5 +1,46 @@
 # Changelog
 
+## v0.8.4 — NemoChonk Prompt Prefix Cache That Actually Hits — 2026-12-27
+
+Release [`v0.8.4`](https://github.com/dardeaw/strata-mxfp4-rdna/releases/tag/v0.8.4).
+Source: `main` on top of v0.8.3. All numbers: RX 9070 16 GB (`gfx1201`),
+NemoChonk-Nano-95B solo serve (`ncx_serve.inc`).
+
+### Prompt Prefix Reuse (`ncx` solo serve)
+
+The checkpoint/resume machinery existed but never fired in production
+(`cache_n=0` on every request of a long session). Four compounding
+causes, all fixed in `engine/src/nemochonk/ncx/ncx_serve.inc`:
+
+- **Unstable prompt tail**: the end-of-prompt checkpoint ends with the
+  template suffix, whose tokenization shifts once the prompt is no
+  longer the last turn (BPE merges across the junction; measured
+  divergence begins 2 tokens before the prompt end), so it is never a
+  prefix of the next turn. There is now a checkpoint 8 tokens before
+  the prompt end (`tail_ckpt`); the final 8 tokens are re-forwarded.
+- **Checkpoint grid 32768 -> 4096 tokens**: most prompts had no
+  mid-prefill checkpoint at all. On the PCIe-bound prefill path a
+  4096-token chunk takes seconds, so the ~33 MiB GDP-state snapshot
+  sync per checkpoint is noise there.
+- **Miss no longer clears the cache**: a miss used to `cks.clear()`,
+  destroying the other conversation's still-valid prefix. Checkpoints
+  now survive and `prune()` drops the ones this request's KV overwrote;
+  shared system/tools heads resume across interleaved requests.
+- **Image requests checkpoint too**: a session with one old image in
+  its history re-encodes it every turn and previously never saved or
+  resumed checkpoints. Image checkpoints are now gated on an FNV-1a
+  signature of the encoded image embeddings (same images resume,
+  different images take the full-prefill path); resume advances
+  `img_next` past the rows the forwarded prefix already consumed.
+
+Measured on a production session (one image in its history):
+101,131-token prompt cold in 229.9 s; the next turn reused 101,358
+tokens, forwarded 837 new tokens in 2.77 s (prefill 83x faster).
+Synthetic checks: same-image extension resumes, a different image
+correctly refuses. For long interleaved sessions raise
+`--max-ckpts` (e.g. 96): the default 12 covers only the newest
+~48k tokens of checkpoints at the 4096 grid.
+
 ## v0.8.3 — Joint Draft Planner (`STRATA_JOINT_PLAN=1`) & C1-C4 Benchmarks — 2026-12-26
 
 Release [`v0.8.3`](https://github.com/dardeaw/strata-mxfp4-rdna/releases/tag/v0.8.3).
