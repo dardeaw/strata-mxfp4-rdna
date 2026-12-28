@@ -304,6 +304,11 @@ inline int env_int(const char* n, int dflt) {
 // concurrency, joint DMTP-5 drafting and the resident-KV expert pool work
 // out of the box. An explicit env var always wins; NCX_CHAMPION_DEFAULTS=0
 // opts out entirely.
+// Elastic KV is the RDNA4 default: NCX_ELASTIC_KV=1 with a 4 GiB cap
+// (NCX_ELASTIC_KV_MAX_GIB). The cap becomes the resident KV size and
+// overrides NCX_KV_RESIDENT for that sizing (the load log says so when both
+// are set); mux slot 0 keeps the elastic resident KV, other slots borrow
+// expert blocks. NCX_ELASTIC_KV=0 opts back to the plain allocation.
 inline void arch_champion_defaults(ArchClass cls) {
     if (cls != ArchClass::RDNA4) return;
     if (const char* v = std::getenv("NCX_CHAMPION_DEFAULTS")) {
@@ -314,11 +319,11 @@ inline void arch_champion_defaults(ArchClass cls) {
         "NCX_WY_B16",   "NCX_KV_RESIDENT", "NCX_PP_DEFER", "NCX_PP_STAGE",
         "NCX_TRUNK_I8", "NCX_MX_SPEC",  "NCX_GEMM_V",   "NCX_POOL_HEAT",
         "NCX_HEAT_MARGIN", "NCX_VICTIM_LFU", "NCX_CPU_EXPERTS", "NCX_SPEC_CPU",
-        "NCX_MUX_PARK_MIB",
+        "NCX_MUX_PARK_MIB", "NCX_ELASTIC_KV", "NCX_ELASTIC_KV_MAX_GIB",
     };
     static const char* kValues[] = {
         "1", "3", "1", "1", "1", "32768", "1", "192",
-        "1", "1", "7", "1", "1", "1", "16", "1", "5632",
+        "1", "1", "7", "1", "1", "1", "16", "1", "5632", "1", "4.0",
     };
     static_assert(sizeof(kNames) / sizeof(kNames[0]) ==
                       sizeof(kValues) / sizeof(kValues[0]),
