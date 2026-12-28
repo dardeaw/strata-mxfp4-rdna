@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.8.6 — Beginner Defaults: 252K Context, 5.5 GiB Park — 2026-12-28
+
+Release [`v0.8.6`](https://github.com/dardeaw/strata-mxfp4-rdna/releases/tag/v0.8.6).
+Source: `main` on top of v0.8.5. Corrects the v0.8.5 beginner-default pick:
+
+- Default `--ctx` is now 258048 tokens (252K) instead of 8192, so a fresh
+  `ncx serve` opens at a usable long-context window out of the box.
+- `NCX_MUX_PARK_MIB=5632` (5.5 GiB) joins the RDNA4 coded defaults: parked
+  conversations keep their host KV copy across slot swaps, so alternating
+  between two full-length conversations no longer cold-prefills the evicted
+  one (a 433K-token conversation needs ~4.4 GiB parked).
+- `NCX_KV_RESIDENT` returns to the champion 32768; all other RDNA4 coded
+  defaults from v0.8.5 are unchanged.
+
 ## v0.8.5 — Joint DMTP Mux Drafting + RDNA4 Coded Champion Defaults — 2026-12-28
 
 Release [`v0.8.5`](https://github.com/dardeaw/strata-mxfp4-rdna/releases/tag/v0.8.5).
