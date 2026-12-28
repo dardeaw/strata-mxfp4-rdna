@@ -12,6 +12,9 @@
 
 static constexpr int MUX_MAX = 8;  // rows of the logits buffer and of a decode-sized step
 
+// kv_res_cap > 0 is the resident/no-resident split: a plain (or uncapped elastic) KV has none, so mux is
+// honestly unavailable there. With an elastic cap (NCX_ELASTIC_KV_MAX_GIB) the cap becomes kv_res_cap:
+// slot 0's KV is the elastic resident allocation and the other slots borrow expert-pool blocks as always.
 static bool mux_supported(const Engine& e) { return !e.tier.full && !e.peer && e.kv_res_cap > 0 && e.tier.nhot >= 8 && e.stc; }
 
 struct MuxConv {                 // a conversation: the tokens whose K/V is held, and the recurrent state at some of its positions

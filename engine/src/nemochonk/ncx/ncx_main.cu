@@ -3377,8 +3377,16 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[ncx] vision encoder on %s: VRAM %.2f GiB, RAM %.2f GiB (%.1fs)\n", vision_enc.on_gpu() ? "GPU" : "CPU", vision_enc.vram_bytes() / 1073741824.0, vision_enc.ram_bytes() / 1073741824.0, now_s() - tl);
             vp = &vision_enc;
         }
-        if (parallel_arg > 1 && mux_supported(e)) return run_serve_mux(e, tmax, prefix_cache_arg != 0, max_ckpts_arg, vp, parallel_arg);
-        if (parallel_arg > 1) std::fprintf(stderr, "[ncx] --parallel needs an expert pool on one GPU and --kv-resident: one request at a time\n");
+        if (parallel_arg > 1 && mux_supported(e)) {
+            // Elastic KV rule with mux: the elastic reservation is slot 0's resident KV (its cap is kv_res_cap);
+            // every other slot keeps the borrowed expert blocks. Uncapped elastic has no resident cap, so it
+            // cannot host mux slots and falls through to the serial loop below with a line saying so.
+            if (e.elastic_on()) std::fprintf(stderr, "[ncx] mux with elastic KV: slot 0 keeps the elastic resident KV (%d tokens), other slots use borrowed blocks\n", e.kv_res_cap);
+            return run_serve_mux(e, tmax, prefix_cache_arg != 0, max_ckpts_arg, vp, parallel_arg);
+        }
+        if (parallel_arg > 1 && e.elastic_on() && e.kv_res_cap <= 0)
+            std::fprintf(stderr, "[ncx] --parallel %d with uncapped elastic KV: mux needs a resident KV cap (NCX_ELASTIC_KV_MAX_GIB or --kv-resident), serving one request at a time\n", parallel_arg);
+        else if (parallel_arg > 1) std::fprintf(stderr, "[ncx] --parallel needs an expert pool on one GPU and --kv-resident: one request at a time\n");
         return run_serve_ncx(e, tmax, prefix_cache_arg != 0, max_ckpts_arg, vp);
     }
     if (cmd == "image") {
