@@ -71,6 +71,7 @@ using bf16 = __nv_bfloat16;
 // --vram-reserve-mib N: VRAM left free for other programs (the app's "GPU memory for other apps"); < 0 = the arch table default (0.375 GiB)
 static double g_vram_reserve_mib = -1;
 static int g_kv_resident = 0;  // --kv-resident N / NCX_KV_RESIDENT=N (0 = all in VRAM)
+static double g_elastic_kv_max_gib = 0;  // NCX_ELASTIC_KV_MAX_GIB: elastic KV VRAM budget in GiB (0 = uncapped, up to max_ctx)
 
 static double now_s() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -149,6 +150,16 @@ constexpr int DD = GDP_HEADS, DB = GDP_HEADS * GDP_HH;
 constexpr int GDP_FUSED = DQ + DK + DV + DG + DD + DB;  // 18528
 constexpr int ATT_HEADS = 16, ATT_HD = 256, IDX_HEADS = 4, IDX_HD = 128, DSA_TOPK = 2048, IDX_TILE = 128;  // was 32: fewer indexer launches per chunk (measured on RX 9070)
 constexpr float EPS = 1e-5f, DSA_EPS = 1e-6f, CLAMP = 16.0f, MAX_FORGET = 0.1f, ROUTED_SCALE = 3.16f;
+
+// NCX_ELASTIC_KV_MAX_GIB -> tokens: the whole KV cache (all DSA layers) costs ndsa * (256+256+128) bf16 per token.
+static int elastic_cap_tokens_for(int ndsa, int max_ctx) {
+    if (g_elastic_kv_max_gib <= 0 || ndsa <= 0) return 0;
+    const double tok = g_elastic_kv_max_gib * 1073741824.0 / ((double)ndsa * (ATT_HD + ATT_HD + IDX_HD) * 2.0);
+    if (tok >= (double)max_ctx) return max_ctx;
+    long v = (long)tok;
+    if (v < DSA_TOPK) v = DSA_TOPK;
+    return (int)v;
+}
 
 // A trunk linear [N,K]: int8 + per-64 float scale (S8_K re-laid out on the GPU) or plain BF16
 struct QLin {
@@ -550,6 +561,7 @@ struct Engine {
     std::vector<ncx::ElasticBuf> ekv;
     std::vector<size_t> ekv_bpt;  // bytes per token of each elastic buffer
     bool elastic_kv = false;
+    int elastic_cap = 0;          // NCX_ELASTIC_KV_MAX_GIB in tokens (0 = uncapped: the reservation is max_ctx)
     size_t ekv_logged = 0;
 #endif
     bf16* kv_alloc(size_t n, int per_token_elems, size_t* acct) {
@@ -861,8 +873,15 @@ struct Engine {
 #if defined(STRATA_USE_HIP)
         { const char* ek = std::getenv("NCX_ELASTIC_KV"); elastic_will_use = (ek != nullptr && ek[0] == '1') && ncx::ElasticBuf::supported(0); }
 #endif
-        const int kv_plan_ctx = (!elastic_will_use && g_kv_resident > 0 && g_kv_resident < max_ctx) ? g_kv_resident : max_ctx;
-        if (!elastic_will_use) state += ndsa * (double)kv_plan_ctx * (ATT_HD + ATT_HD + IDX_HD) * 2;  // elastic KV or --kv-resident reduces VRAM KV footprint
+        // VRAM budget: a capped KV (elastic cap, else --kv-resident) is counted at its cap; uncapped elastic
+        // reserves the whole context and is counted in full (it used to be skipped, so the plan pretended the
+        // KV was free and the expert pool was sized as if the KV would never grow into it).
+        int kv_plan_ctx = max_ctx;
+        if (elastic_will_use) {
+            const int cap = elastic_cap_tokens_for(ndsa, max_ctx);
+            if (cap > 0) kv_plan_ctx = cap;
+        } else if (g_kv_resident > 0 && g_kv_resident < max_ctx) kv_plan_ctx = g_kv_resident;
+        state += ndsa * (double)kv_plan_ctx * (ATT_HD + ATT_HD + IDX_HD) * 2;
         const double T = Tmax;
         double sc = 0;
         sc += T * R * H * 4 + T * 4;
@@ -992,6 +1011,19 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         const char* ek = std::getenv("NCX_ELASTIC_KV");
         elastic_kv = (ek != nullptr && ek[0] == '1') && ncx::ElasticBuf::supported(0);  // opt-in until the results match the plain allocation
         std::fprintf(stderr, "[ncx] KV cache: %s\n", elastic_kv ? "elastic (hipMemAddressReserve + 2 MiB chunks mapped as the context grows)" : "plain allocation");
+        if (elastic_kv && g_elastic_kv_max_gib > 0) {
+            int ndsa = 0;
+            for (int lid : pack.layer_ids) {
+                const std::string pre = "layers." + std::to_string(lid) + ".";
+                if (pack.find(pre + "attention.w_gdp_in.weight")) {}
+                else if (pack.find(pre + "attention.wq.weight")) ++ndsa;
+            }
+            elastic_cap = elastic_cap_tokens_for(ndsa, max_ctx);
+            std::fprintf(stderr, "[ncx] elastic KV cap %.3f GiB = %d tokens of %d (VA reservation follows the cap; over-cap KV uses borrowed expert blocks, then host spill)\n",
+                         g_elastic_kv_max_gib, elastic_cap, max_ctx);
+            if (g_kv_resident > 0 && g_kv_resident != elastic_cap)
+                std::fprintf(stderr, "[ncx] the elastic cap (%d tokens) overrides NCX_KV_RESIDENT (%d) for the resident KV size\n", elastic_cap, g_kv_resident);
+        }
     }
 #endif
     {
@@ -1127,8 +1159,13 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                     d.vc = (bf16*)kv_arena.add((size_t)ATT_HD * 2);
                     d.ikc = (bf16*)kv_arena.add((size_t)IDX_HD * 2);
                     if (!d.kc || !d.vc || !d.ikc) { std::fprintf(stderr, "elastic KV: address reservation failed\n"); return false; }
+#if defined(STRATA_USE_HIP)
+                } else if (const int res_tokens = elastic_cap > 0 ? elastic_cap : g_kv_resident; res_tokens > 0 && res_tokens < max_ctx) {
+                    kv_res_cap = res_tokens;
+#else
                 } else if (g_kv_resident > 0 && g_kv_resident < max_ctx) {
                     kv_res_cap = g_kv_resident;
+#endif
                     d.kc_res = kv_alloc((size_t)kv_res_cap * ATT_HD, ATT_HD, &bytes_state);
                     d.vc_res = kv_alloc((size_t)kv_res_cap * ATT_HD, ATT_HD, &bytes_state);
                     d.ikc_res = kv_alloc((size_t)kv_res_cap * IDX_HD, IDX_HD, &bytes_state);
@@ -3166,6 +3203,7 @@ int main(int argc, char** argv) {
     if (g_kv_resident <= 0) {
         if (const char* kv_env = std::getenv("NCX_KV_RESIDENT")) g_kv_resident = std::atoi(kv_env);
     }
+    if (const char* eg = std::getenv("NCX_ELASTIC_KV_MAX_GIB")) g_elastic_kv_max_gib = std::atof(eg);
     if (g_kv_resident > 0 && g_kv_resident < DSA_TOPK) g_kv_resident = DSA_TOPK;
     if (peer_dev_arg == -2) {  // --peer-auto: the next visible CUDA device (the primary is the first one CUDA lists = the fastest)
         int nd = 0;
