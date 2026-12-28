@@ -616,6 +616,7 @@ struct Engine {
                 }
             }
         }
+        if (pp_on && pp_S <= 1) pp_end();
         CK(cudaStreamSynchronize(st));
         const int live = std::max(0, std::min(pos, max_ctx));
         if (live > 0) {
@@ -1258,9 +1259,15 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                 if (g_kv_resident > 0 && g_kv_resident < max_ctx) {
                     kv_res_cap = g_kv_resident;
 #endif
-                    d.kc_res = kv_alloc((size_t)kv_res_cap * ATT_HD, ATT_HD, &bytes_state);
-                    d.vc_res = kv_alloc((size_t)kv_res_cap * ATT_HD, ATT_HD, &bytes_state);
-                    d.ikc_res = kv_alloc((size_t)kv_res_cap * IDX_HD, IDX_HD, &bytes_state);
+#if defined(STRATA_USE_HIP)
+                    const int res_va_tokens = (elastic_kv && elastic_cap > 0 && kv_res_cap == elastic_cap)
+                        ? std::min(max_ctx, kv_res_cap + 12288) : kv_res_cap;  // + margin rows: tiles past the last valid cell stay mapped
+#else
+                    const int res_va_tokens = kv_res_cap;
+#endif
+                    d.kc_res = kv_alloc((size_t)res_va_tokens * ATT_HD, ATT_HD, &bytes_state);
+                    d.vc_res = kv_alloc((size_t)res_va_tokens * ATT_HD, ATT_HD, &bytes_state);
+                    d.ikc_res = kv_alloc((size_t)res_va_tokens * IDX_HD, IDX_HD, &bytes_state);
                     CK(cudaHostAlloc(&d.kc_host, (size_t)max_ctx * ATT_HD * sizeof(bf16), cudaHostAllocMapped));
                     CK(cudaHostAlloc(&d.vc_host, (size_t)max_ctx * ATT_HD * sizeof(bf16), cudaHostAllocMapped));
                     CK(cudaHostAlloc(&d.ikc_host, (size_t)max_ctx * IDX_HD * sizeof(bf16), cudaHostAllocMapped));
