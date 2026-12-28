@@ -562,6 +562,8 @@ struct Engine {
     std::vector<size_t> ekv_bpt;  // bytes per token of each elastic buffer
     bool elastic_kv = false;
     int elastic_cap = 0;          // NCX_ELASTIC_KV_MAX_GIB in tokens (0 = uncapped: the reservation is max_ctx)
+    bool elastic_failed = false;  // a map failure (or an over-cap pre-spill) switched this context to host KV
+    uint64_t elastic_map_fails = 0, elastic_spills = 0;
     size_t ekv_logged = 0;
 #endif
     bf16* kv_alloc(size_t n, int per_token_elems, size_t* acct) {
@@ -584,13 +586,77 @@ struct Engine {
         if (const char* kf = std::getenv("NCX_KV_FILL")) CK(cudaMemset(pk, std::atoi(kf), n * sizeof(bf16)));  // debug: poison / zero the plain KV like the elastic path does
         return pk;
     }
+    // Switch every DSA layer's KV to the pinned host buffers (allocated on first use: the plain elastic path
+    // has none) and copy the live cells over. Used when a chunk cannot be mapped (or the cap is crossed and no
+    // borrowed block took the context): degrade to the host path instead of exiting, the output is unchanged.
+    bool kv_spill_to_host(const char* why) {
+        bool any = false;
+        for (auto& l : L) if (l.mixer == 2 && !l.dsa.kv_spilled) { any = true; break; }
+        if (!any) return true;  // already spilled (kv_fit got there first)
+        for (auto& l : L) {
+            if (l.mixer != 2) continue;
+            Dsa& d = l.dsa;
+            if (!d.kc_host) {
+                const bool ok = cudaHostAlloc(&d.kc_host, (size_t)max_ctx * ATT_HD * sizeof(bf16), cudaHostAllocMapped) == cudaSuccess &&
+                                cudaHostAlloc(&d.vc_host, (size_t)max_ctx * ATT_HD * sizeof(bf16), cudaHostAllocMapped) == cudaSuccess &&
+                                cudaHostAlloc(&d.ikc_host, (size_t)max_ctx * IDX_HD * sizeof(bf16), cudaHostAllocMapped) == cudaSuccess &&
+                                cudaHostGetDevicePointer(&d.kc_hdev, d.kc_host, 0) == cudaSuccess &&
+                                cudaHostGetDevicePointer(&d.vc_hdev, d.vc_host, 0) == cudaSuccess &&
+                                cudaHostGetDevicePointer(&d.ikc_hdev, d.ikc_host, 0) == cudaSuccess;
+                if (!ok) {
+                    std::fprintf(stderr, "[kv] elastic KV %s: host spill allocation failed\n", why);
+                    if (d.kc_host) cudaFreeHost(d.kc_host);
+                    if (d.vc_host) cudaFreeHost(d.vc_host);
+                    if (d.ikc_host) cudaFreeHost(d.ikc_host);
+                    d.kc_host = d.vc_host = d.ikc_host = nullptr;
+                    d.kc_hdev = d.vc_hdev = d.ikc_hdev = nullptr;
+                    return false;
+                }
+            }
+        }
+        CK(cudaStreamSynchronize(st));
+        const int live = std::max(0, std::min(pos, max_ctx));
+        if (live > 0) {
+            for (auto& l : L) {
+                if (l.mixer != 2 || l.dsa.kv_spilled) continue;
+                Dsa& d = l.dsa;
+                CK(cudaMemcpyAsync(d.kc_host, d.kc, (size_t)live * ATT_HD * sizeof(bf16), cudaMemcpyDeviceToHost, st));
+                CK(cudaMemcpyAsync(d.vc_host, d.vc, (size_t)live * ATT_HD * sizeof(bf16), cudaMemcpyDeviceToHost, st));
+                CK(cudaMemcpyAsync(d.ikc_host, d.ikc, (size_t)live * IDX_HD * sizeof(bf16), cudaMemcpyDeviceToHost, st));
+            }
+            CK(cudaStreamSynchronize(st));
+        }
+        for (auto& l : L) {
+            if (l.mixer != 2) continue;
+            Dsa& d = l.dsa;
+            d.kv_spilled = true;
+            d.kc = d.kc_hdev; d.vc = d.vc_hdev; d.ikc = d.ikc_hdev;
+        }
+        std::fprintf(stderr, "[kv] elastic KV %s: switched to host spill (%d live cells, spill #%llu, map failures %llu)\n",
+                     why, live, (unsigned long long)++elastic_spills, (unsigned long long)elastic_map_fails);
+        return true;
+    }
     void kv_ensure(int upto) {
 #if defined(STRATA_USE_HIP)
-        if (!elastic_kv) return;
+        if (!elastic_kv || elastic_failed) return;
+        if (kv_blk != NO_BLK) return;  // live KV is a borrowed expert-pool block (fully allocated); the elastic buffers are not in use
+        // Ahead of the forward, not mid-kernel: past the elastic cap with no borrowed block (kv_fit declined or
+        // the pp path skipped it), spill now instead of mapping past the reservation or spilling per layer.
+        // Mux multi-slot contexts keep the host buffers as their bounce copy: no host overflow there.
+        if (elastic_cap > 0 && upto > elastic_cap && !kv_multi) {
+            if (kv_spill_to_host("over the elastic cap")) elastic_failed = true;
+            else std::fprintf(stderr, "[kv] elastic KV: over the cap (%d > %d tokens) and host spill unavailable; continuing in VRAM\n", upto, elastic_cap);
+            return;
+        }
         // the attention / indexer kernels read whole split-KV tiles past the last valid position (masked): map a margin of rows (4096-row rounding + 8192), never past the reserved range
         const int upto_m = std::min(max_ctx, ((upto + 4095) / 4096) * 4096 + 8192);
         for (size_t i = 0; i < ekv.size(); ++i) {
-            if (!ekv[i].ensure(std::min((size_t)upto_m * ekv_bpt[i], ekv[i].reserved_bytes()))) { std::fprintf(stderr, "elastic KV: cannot map memory for %d tokens\n", upto_m); std::exit(2); }
+            if (!ekv[i].ensure(std::min((size_t)upto_m * ekv_bpt[i], ekv[i].reserved_bytes()))) {
+                ++elastic_map_fails;
+                std::fprintf(stderr, "[kv] elastic KV: cannot map memory for %d tokens (buffer %zu) - degrading to host spill\n", upto_m, i);
+                if (!kv_multi && kv_spill_to_host("map failed")) elastic_failed = true;
+                return;
+            }
         }
         size_t tot = 0;
         for (auto& b : ekv) tot += b.mapped_bytes();
@@ -2305,6 +2371,9 @@ void Engine::reset() {
     }
     CK(cudaStreamSynchronize(st));
     kv_trim();
+#if defined(STRATA_USE_HIP)
+    elastic_failed = false;  // the resident pointers (if any) were restored above and kv_trim unmapped the buffers: map again on the next forward
+#endif
     if (kv_elastic) {  // the context is empty again: give the KV memory back
         const size_t before = kv_arena.mapped_bytes();
         kv_arena.shrink(0);
