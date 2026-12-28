@@ -655,6 +655,7 @@ struct Engine {
         const int upto_m = std::min(max_ctx, ((upto + 4095) / 4096) * 4096 + 8192);
         for (size_t i = 0; i < ekv.size(); ++i) {
             if (!ekv[i].ensure(std::min((size_t)upto_m * ekv_bpt[i], ekv[i].reserved_bytes()))) {
+                (void)cudaGetLastError();  // the failed hipMemCreate/Map must not poison the forward's GetLastError checks
                 ++elastic_map_fails;
                 std::fprintf(stderr, "[kv] elastic KV: cannot map memory for %d tokens (buffer %zu) - degrading to host spill\n", upto_m, i);
                 if (!kv_multi && kv_spill_to_host("map failed")) elastic_failed = true;
