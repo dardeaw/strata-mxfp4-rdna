@@ -246,6 +246,7 @@ struct Engine {
     bool kv_elastic = false;
 #endif
     int kv_res_cap = 0;         // --kv-resident N when 0 < N < max_ctx (0 = plain full VRAM KV)
+    bool kv_host_spilled = false;  // this context's KV lives in the pinned host buffers (speculative decode stands down there)
     size_t kv_logged = 0;
     cudaStream_t st = nullptr;
     cudaStream_t st2 = nullptr;  // nc-fastmtp: second stream of a decode window (ShortcutMoE overlap)
@@ -635,6 +636,7 @@ struct Engine {
             d.kv_spilled = true;
             d.kc = d.kc_hdev; d.vc = d.vc_hdev; d.ikc = d.ikc_hdev;
         }
+        kv_host_spilled = true;
         std::fprintf(stderr, "[kv] elastic KV %s: switched to host spill (%d live cells, spill #%llu, map failures %llu)\n",
                      why, live, (unsigned long long)++elastic_spills, (unsigned long long)elastic_map_fails);
         return true;
@@ -668,7 +670,9 @@ struct Engine {
             ekv_logged = tot;
             size_t fb = 0, tb = 0;
             cudaMemGetInfo(&fb, &tb);
-            std::fprintf(stderr, "[kv] ctx %d: KV mapped %.3f GiB, GPU used %.2f GiB\n", upto, tot / 1073741824.0, (tb - fb) / 1073741824.0);
+            std::fprintf(stderr, "[kv] ctx %d: KV mapped %.3f GiB of cap %.3f GiB (spills %llu, map fails %llu), GPU used %.2f GiB\n", upto, tot / 1073741824.0,
+                         g_elastic_kv_max_gib > 0 ? g_elastic_kv_max_gib : tot / 1073741824.0,
+                         (unsigned long long)elastic_spills, (unsigned long long)elastic_map_fails, (tb - fb) / 1073741824.0);
         }
 #else
         (void)upto;
@@ -683,12 +687,36 @@ struct Engine {
         if (tot) {
             size_t fb = 0, tb = 0;
             cudaMemGetInfo(&fb, &tb);
-            std::fprintf(stderr, "[kv] reset: KV unmapped %.3f GiB, GPU used %.2f GiB\n", tot / 1073741824.0, (tb - fb) / 1073741824.0);
+            std::fprintf(stderr, "[kv] reset: KV unmapped %.3f GiB, GPU used %.2f GiB (spills %llu, map fails %llu cumulative)\n", tot / 1073741824.0, (tb - fb) / 1073741824.0,
+                         (unsigned long long)elastic_spills, (unsigned long long)elastic_map_fails);
         }
         ekv_logged = 0;
 #endif
     }
 
+    // Give back the elastic chunks above `tokens` (2 MiB granularity). Off by default: the high-water
+    // mapping is retained across contexts/slot switches (NCX_ELASTIC_KV_TRIM=1 enables it; the margin
+    // rows above `tokens` stay mapped so the attention tiles still land on mapped pages).
+    void kv_trim_to(int tokens) {
+#if defined(STRATA_USE_HIP)
+        if (!elastic_kv || elastic_failed || kv_host_spilled) return;
+        static const bool on = std::getenv("NCX_ELASTIC_KV_TRIM") && std::atoi(std::getenv("NCX_ELASTIC_KV_TRIM")) != 0;
+        if (!on) return;
+        const int keep = std::min(max_ctx, tokens + 12288);
+        size_t before = 0, after = 0;
+        for (auto& b : ekv) before += b.mapped_bytes();
+        if (before == 0) return;
+        for (size_t i = 0; i < ekv.size(); ++i) {
+            const size_t want = std::min((size_t)keep * ekv_bpt[i], ekv[i].reserved_bytes());
+            if (ekv[i].mapped_bytes() > want) ekv[i].trim(want);
+        }
+        for (auto& b : ekv) after += b.mapped_bytes();
+        if (after < before) {
+            ekv_logged = after;
+            std::fprintf(stderr, "[kv] trim-to-pos %d: KV unmapped %.3f GiB (mapped now %.3f GiB)\n", tokens, (before - after) / 1073741824.0, after / 1073741824.0);
+        }
+#endif
+    }
     // The one elastic KV implementation per platform (HIP: ElasticBuf chunks; CUDA: the KvArena VMM):
     // logging reads the mapped size through here so callers do not name either store.
     size_t elastic_mapped_bytes() const {
@@ -1878,6 +1906,7 @@ bool Engine::kv_fit(int need) {
     }
     if (!ok && pos > kv_res_cap) {
         for (auto& l : L) if (l.mixer == 2) { Dsa& d = l.dsa; d.kv_spilled = true; d.kc = d.kc_hdev; d.vc = d.vc_hdev; d.ikc = d.ikc_hdev; }
+        kv_host_spilled = true;
         kv_cap_now = kv_res_cap;
     } else {
         kv_point(kv_blk == NO_BLK ? nullptr : (bf16*)(tier.d_pool + kv_blk), cap);
@@ -2408,6 +2437,7 @@ void Engine::reset() {
 #if defined(STRATA_USE_HIP)
     elastic_failed = false;  // the resident pointers (if any) were restored above and kv_trim unmapped the buffers: map again on the next forward
 #endif
+    kv_host_spilled = false;
 #if !defined(STRATA_USE_HIP)
     if (kv_elastic) {  // the context is empty again: give the KV memory back
         const size_t before = kv_arena.mapped_bytes();
@@ -2489,6 +2519,7 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
         d.kc = d.kc_hdev;
         d.vc = d.vc_hdev;
         d.ikc = d.ikc_hdev;
+        kv_host_spilled = true;
     }
     nc_kv_cache_append(d_dsa_k, d_dsa_v, d.kc, d.vc, p0, T, ATT_HD, st, NcKvType::BF16);
     nc_layernorm_bf16(d_idx_k, d.kn_w, d.kn_b, d_idx_kn, T, IDX_HD, DSA_EPS, st);

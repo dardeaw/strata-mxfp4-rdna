@@ -277,6 +277,7 @@ struct Mux {
             if (l.mixer == 2) { l.dsa.kc = s.d[k].kc; l.dsa.vc = s.d[k].vc; l.dsa.ikc = s.d[k].ikc; l.dsa.kv_spilled = s.spilled; }
         }
         e.pos = s.pos;
+        if (i == 0) e.kv_trim_to(s.pos);  // slot 0's elastic chunks above its live length are dead (when enabled)
         e.kv_cap_now = s.cap;
         e.kv_blk = s.blk;
         e.kv_home = i == 0;
@@ -396,8 +397,11 @@ struct Mux {
         e.pos = 0;
         e.kv_want = want;
         if (!e.kv_fit((int)c.live.size() + 1)) return false;
-        if (act == 0 && (int)c.live.size() > std::max(e.kv_cap_now, e.kv_res_cap))
+        if (act == 0 && (int)c.live.size() > std::max(e.kv_cap_now, e.kv_res_cap)) {
             for (auto& l : e.L) if (l.mixer == 2) { l.dsa.kv_spilled = true; l.dsa.kc = l.dsa.kc_hdev; l.dsa.vc = l.dsa.vc_hdev; l.dsa.ikc = l.dsa.ikc_hdev; }
+            e.kv_host_spilled = true;
+        }
+        if (act == 0 && !e.kv_host_spilled) e.kv_ensure((int)c.live.size() + 1);  // remap elastic chunks the copy-in lands on (no-op for borrowed/host)
         kv_host(c.kv, c.live.size(), false);
         c.kv = std::vector<uint8_t>();
         S[(size_t)act].conv = std::move(c);
@@ -734,7 +738,7 @@ struct Mux {
             if (r.max_new == 0) { r.ph = MuxReq::PREFILL; done(id, "length"); return; }
             r.ph = MuxReq::DECODE;
             r.tg0 = now_s();
-            if (r.temp <= 0.f && g_serve_spec) {
+            if (r.temp <= 0.f && g_serve_spec && !e.kv_host_spilled) {  // spec stands down on host-spilled KV
                 r.spec.reset(new Spec2(*proto));
                 r.spec->cfg.rho0 = e.acfg.spec_rho0;
                 r.spec->set_prediction(r.pred);

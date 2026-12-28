@@ -324,6 +324,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (!best->mtp_ok) mtp_live = false;
             have_prev = true;
             ncx_ckpt_restore(e, *best);
+            e.kv_trim_to(e.pos);  // a shorter resumed context gives back the elastic chunks above it (when enabled)
             if (has_img) {  // forward() consumes one embedding row per [IMG] token; skip the rows the forwarded prefix already used
                 size_t seen10 = 0;
                 for (int t : best->toks) seen10 += (t == 10);
@@ -359,7 +360,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             // prompt is no longer the last turn (measured on .67: divergence begins 2 tokens before the end, so an
             // end-of-prompt checkpoint is never a prefix of the next turn's prompt; the final 8 are re-forwarded)
             e.forward(ids.data() + o, T);
-            if (mtp_live) {
+            if (mtp_live && !e.kv_host_spilled) {
                 Engine::Mtp& mm = e.mtp;
                 if (have_prev) { int t0i = ids[(size_t)o]; mtp_kv_only(e, &t0i, mm.h_prev, 1); }
                 for (int mo = 1; mo < T; mo += tmax) {
@@ -414,7 +415,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         unsigned long long pred_drafted = 0, pred_accepted = 0, look_drafted = 0, look_accepted = 0;
         // Speculative decode (greedy only): drafts from the client's predicted output and from the history, verified in one window.
         // Lossless: the output is what plain decoding gives (row-invariant kernels; CPU experts are off while this runs).
-        if (temp <= 0.f && g_serve_spec) {
+        if (temp <= 0.f && g_serve_spec && !e.kv_host_spilled) {  // spec stands down on host-spilled KV (its verify/MTP paths assume device KV)
             static Spec2* sp = nullptr;  // costs and acceptance estimates carry over from request to request
             if (!sp) sp = new Spec2(e);
             Spec2& S = *sp;
