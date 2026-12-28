@@ -205,3 +205,10 @@ Environment="NCX_VICTIM_LFU=1"
 Environment="NCX_CPU_EXPERTS=16"
 Environment="NCX_SPEC_CPU=1"
 ```
+
+On RDNA4 (RX 9070 / gfx1201) these values are now the built-in defaults
+(`arch_champion_defaults` in `ncx_arch.hpp`, applied at engine startup for
+unset variables), so a fresh deploy reaches the champion numbers with no
+environment setup; an explicit env var still wins, and
+`NCX_CHAMPION_DEFAULTS=0` opts out. Other architectures keep needing the
+drop-in above.

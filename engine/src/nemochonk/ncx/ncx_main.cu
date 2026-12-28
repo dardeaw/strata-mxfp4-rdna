@@ -3085,6 +3085,12 @@ int main(int argc, char** argv) {
         if (sm == "spin") fl = cudaDeviceScheduleSpin; else if (sm == "yield") fl = cudaDeviceScheduleYield; else if (sm == "block") fl = cudaDeviceScheduleBlockingSync;
         cudaSetDeviceFlags(fl);
     }
+    {   // RDNA4 champion defaults (perf.conf values): set before any Engine
+        // construction or getenv read below; explicit env still wins.
+        ncx::ArchInfo ai0;
+        if (cudaSetDevice(0) == cudaSuccess && ncx::detect_arch(0, ai0))
+            ncx::arch_champion_defaults(ai0.cls);
+    }
     int cpu_experts_arg = -1, prefix_cache_arg = 1, max_ckpts_arg = 12, parallel_arg = 1;
     std::string predict_arg;
     int spec_arg = -1;

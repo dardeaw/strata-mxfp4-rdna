@@ -299,6 +299,39 @@ inline int env_int(const char* n, int dflt) {
 }
 
 // env overrides (a user setting always wins over the table)
+// Champion perf.conf defaults for RDNA4 (measured on RX 9070 / gfx1201):
+// unset NCX_* variables take the measured values so that --parallel mux
+// concurrency, joint DMTP-5 drafting and the resident-KV expert pool work
+// out of the box. An explicit env var always wins; NCX_CHAMPION_DEFAULTS=0
+// opts out entirely.
+inline void arch_champion_defaults(ArchClass cls) {
+    if (cls != ArchClass::RDNA4) return;
+    if (const char* v = std::getenv("NCX_CHAMPION_DEFAULTS")) {
+        if (std::atoi(v) == 0) return;
+    }
+    static const char* kNames[] = {
+        "NCX_GRP_DB",   "NCX_GRP_I8",   "NCX_FORCE_WY", "NCX_WY",
+        "NCX_WY_B16",   "NCX_KV_RESIDENT", "NCX_PP_DEFER", "NCX_PP_STAGE",
+        "NCX_TRUNK_I8", "NCX_MX_SPEC",  "NCX_GEMM_V",   "NCX_POOL_HEAT",
+        "NCX_HEAT_MARGIN", "NCX_VICTIM_LFU", "NCX_CPU_EXPERTS", "NCX_SPEC_CPU",
+    };
+    static const char* kValues[] = {
+        "1", "3", "1", "1", "1", "32768", "1", "192",
+        "1", "1", "7", "1", "1", "1", "16", "1",
+    };
+    static_assert(sizeof(kNames) / sizeof(kNames[0]) ==
+                      sizeof(kValues) / sizeof(kValues[0]),
+                  "champion default name/value count mismatch");
+    for (size_t i = 0; i < sizeof(kNames) / sizeof(kNames[0]); ++i) {
+        if (std::getenv(kNames[i]) != nullptr) continue;
+#ifdef _WIN32
+        _putenv_s(kNames[i], kValues[i]);
+#else
+        setenv(kNames[i], kValues[i], 0);
+#endif
+    }
+}
+
 inline void arch_apply_env(ArchConfig& k) {
     k.w1_rows_per_warp = env_int("NCX_W1R", k.w1_rows_per_warp);
     k.w2_passes = env_int("NCX_W2P", k.w2_passes);
