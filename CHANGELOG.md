@@ -1,5 +1,34 @@
 # Changelog
 
+## v0.8.5 — Joint DMTP Mux Drafting + RDNA4 Coded Champion Defaults — 2026-12-28
+
+Release [`v0.8.5`](https://github.com/dardeaw/strata-mxfp4-rdna/releases/tag/v0.8.5).
+Source: `main` on top of v0.8.4. All numbers: RX 9070 16 GB (`gfx1201`),
+NemoChonk-Nano-95B-A7B (`ncx` serve, `--parallel 4`).
+
+### Joint DMTP-5 mux drafting (merged from `feat/ncx-mux-joint-mtp`)
+
+- Joint draft cost planner (`PlanJointDrafts`) and `mtp_forward_mux`:
+  concurrent requests draft in one cost-planned pass instead of serializing
+  behind one another.
+- `--parallel` prompt prefix cache on top of the v0.8.4 solo-serve reuse fix;
+  parked conversations resume from host-held KV + checkpoints.
+- Measured: single-stream decode ~76-84 tok/s, 4-way concurrent aggregate
+  ~117 tok/s; 96k-token two-turn session resumes with 96025/96056 cached
+  tokens (0.9 s vs 25.4 s cold).
+
+### RDNA4 champion perf.conf becomes coded defaults
+
+- The measured gfx1201 environment (grouped prefill, resident KV pool,
+  prefill defer/stage, joint spec CPU experts) now applies at engine startup
+  on RDNA4 for unset variables; explicit env still wins and
+  `NCX_CHAMPION_DEFAULTS=0` opts out. Without it, `--parallel` silently
+  serialized (42 tok/s single, ~40 tok/s aggregate).
+- Beginner default `NCX_KV_RESIDENT` raised 32768 -> 131072 tokens
+  (~1.25 GiB VRAM): a fresh deploy reaches the champion mux behavior with
+  the expert pool still dominant; `--ctx 262144` remains the documented
+  default context.
+
 ## v0.8.4 — NemoChonk Prompt Prefix Cache That Actually Hits — 2026-12-27
 
 Release [`v0.8.4`](https://github.com/dardeaw/strata-mxfp4-rdna/releases/tag/v0.8.4).
