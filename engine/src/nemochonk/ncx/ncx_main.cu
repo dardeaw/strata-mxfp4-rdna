@@ -377,6 +377,16 @@ struct Engine {
     int kv_want = 0;               // cells the active request is known to need (its whole prompt)
     size_t pool_hot_end() const { return tier.slot_off[(size_t)tier.nhot - 1] + (kv_lent.empty() ? tier.slot_cap[(size_t)tier.nhot - 1] : kv_lent.front().cap); }
     size_t kv_low() const { size_t lo = pool_hot_end(); for (const auto& b : kv_blks) lo = std::min(lo, b.off); return lo; }
+    // tier.nlive is the first slot not holding a live expert: it must stay below every slot lent to a
+    // K/V block (kv_lent) or to elastic KV growth (elastic_lent) - three lenders share the tail region.
+    void recompute_nlive_from_lent() {
+        int lo = tier.nhot;
+        for (const auto& v : kv_lent) lo = std::min(lo, v.slot);
+#if defined(STRATA_USE_HIP)
+        for (const auto& v : elastic_lent) lo = std::min(lo, v.slot);
+#endif
+        tier.nlive = lo;
+    }
     size_t blk_alloc(size_t bytes);
     void blk_drop(size_t off);
     void blk_restore();
@@ -648,7 +658,8 @@ struct Engine {
     // expert slots to KV accounting so short contexts keep full expert coverage; trimming returns them
     // and re-fetches their experts (the same tail-lending blk_alloc/blk_restore use for borrowed blocks).
     void kv_lend_for_growth(size_t mapped_now) {
-        if (tier.full || peer || mapped_now <= elastic_mapped_prev) { elastic_mapped_prev = mapped_now; return; }
+        if (mapped_now <= elastic_mapped_prev) { elastic_mapped_prev = mapped_now; return; }
+        if (tier.full || peer || pp_on) return;  // pp_begin owns the tail slots right now: the delta lends on a later forward
         const size_t want = mapped_now - elastic_mapped_prev;
         elastic_mapped_prev = mapped_now;
         size_t got = 0;
@@ -673,19 +684,22 @@ struct Engine {
     void kv_restore_elastic(size_t freed) {
         if (elastic_lent.empty() || freed == 0) return;
         size_t done = 0;
+        const size_t low = kv_low();
         while (!elastic_lent.empty() && done < freed) {
             const KvLent v = elastic_lent.back();
             elastic_lent.pop_back();
             tier.slot_cap[(size_t)v.slot] = v.cap;
-            tier.nlive = v.slot + 1;
             elastic_lent_bytes -= v.cap;
             done += v.cap;
-            if (v.g < 0 || tier.res[(size_t)v.g] >= 0) continue;
+            // never refetch into a slot a live K/V block still covers (blk_restore's kv_low guard);
+            // the expert is re-admitted on its next miss instead
+            if (v.g < 0 || tier.res[(size_t)v.g] >= 0 || tier.slot_off[(size_t)v.slot] + v.cap > low) continue;
             fetch_expert(v.g, v.slot, stc);
             tier.res[(size_t)v.g] = v.slot;
             tier.slot_g[(size_t)v.slot] = v.g;
             tier.last[(size_t)v.slot] = 0;
         }
+        recompute_nlive_from_lent();
         CK(cudaStreamSynchronize(stc));
         std::fprintf(stderr, "[kv] elastic KV shrank: restored %.2f GiB of expert slots (lent now %.2f GiB)\n",
                      done / 1073741824.0, elastic_lent_bytes / 1073741824.0);
@@ -1927,7 +1941,6 @@ void Engine::blk_restore() {
         if (tier.slot_off[(size_t)v.slot] + v.cap > low) break;
         kv_lent.pop_back();
         tier.slot_cap[(size_t)v.slot] = v.cap;
-        tier.nlive = v.slot + 1;
         if (v.g < 0 || tier.res[(size_t)v.g] >= 0) continue;
         fetch_expert(v.g, v.slot, stc);
         tier.res[(size_t)v.g] = v.slot;
@@ -1935,6 +1948,7 @@ void Engine::blk_restore() {
         tier.last[(size_t)v.slot] = 0;
     }
     tier.fetch_bytes = fb;
+    recompute_nlive_from_lent();
     CK(cudaStreamSynchronize(stc));
 }
 // Make the K/V location of the active sequence hold `need` cells (and shrink it back at the start of a new context).
