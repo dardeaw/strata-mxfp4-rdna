@@ -568,6 +568,8 @@ struct Engine {
     bool elastic_failed = false;  // a map failure (or an over-cap pre-spill) switched this context to host KV
     uint64_t elastic_map_fails = 0, elastic_spills = 0;
     size_t ekv_logged = 0;
+    std::vector<KvLent> elastic_lent;  // expert slots lent to elastic KV growth (restored when the KV shrinks)
+    size_t elastic_lent_bytes = 0, elastic_mapped_prev = 0;
 #endif
     bf16* kv_alloc(size_t n, int per_token_elems, size_t* acct) {
 #if defined(STRATA_USE_HIP)
@@ -641,6 +643,53 @@ struct Engine {
                      why, live, (unsigned long long)++elastic_spills, (unsigned long long)elastic_map_fails);
         return true;
     }
+    // Elastic KV growth maps physical chunks outside the expert pool (the pool was sized with that
+    // growth held out of its budget in setup_experts). As the mapping actually grows, lend the coldest
+    // expert slots to KV accounting so short contexts keep full expert coverage; trimming returns them
+    // and re-fetches their experts (the same tail-lending blk_alloc/blk_restore use for borrowed blocks).
+    void kv_lend_for_growth(size_t mapped_now) {
+        if (tier.full || peer || mapped_now <= elastic_mapped_prev) { elastic_mapped_prev = mapped_now; return; }
+        const size_t want = mapped_now - elastic_mapped_prev;
+        elastic_mapped_prev = mapped_now;
+        size_t got = 0;
+        int nslots = 0;
+        while (got < want && tier.nlive > 0) {
+            const int slot = tier.nlive - 1;
+            const uint32_t cap = tier.slot_cap[(size_t)slot];
+            if (cap == 0) break;  // already lent to a borrowed K/V block: accounted there
+            const int g = tier.slot_g[(size_t)slot];
+            elastic_lent.push_back({slot, g, cap});
+            if (g >= 0) tier.res[(size_t)g] = -1;
+            tier.slot_g[(size_t)slot] = -1;
+            tier.slot_cap[(size_t)slot] = 0;
+            tier.nlive = slot;
+            elastic_lent_bytes += cap;
+            got += cap;
+            ++nslots;
+        }
+        if (got) std::fprintf(stderr, "[kv] elastic KV mapped %.3f GiB: lent %d expert slots (%.2f GiB) to KV growth\n",
+                              mapped_now / 1073741824.0, nslots, elastic_lent_bytes / 1073741824.0);
+    }
+    void kv_restore_elastic(size_t freed) {
+        if (elastic_lent.empty() || freed == 0) return;
+        size_t done = 0;
+        while (!elastic_lent.empty() && done < freed) {
+            const KvLent v = elastic_lent.back();
+            elastic_lent.pop_back();
+            tier.slot_cap[(size_t)v.slot] = v.cap;
+            tier.nlive = v.slot + 1;
+            elastic_lent_bytes -= v.cap;
+            done += v.cap;
+            if (v.g < 0 || tier.res[(size_t)v.g] >= 0) continue;
+            fetch_expert(v.g, v.slot, stc);
+            tier.res[(size_t)v.g] = v.slot;
+            tier.slot_g[(size_t)v.slot] = v.g;
+            tier.last[(size_t)v.slot] = 0;
+        }
+        CK(cudaStreamSynchronize(stc));
+        std::fprintf(stderr, "[kv] elastic KV shrank: restored %.2f GiB of expert slots (lent now %.2f GiB)\n",
+                     done / 1073741824.0, elastic_lent_bytes / 1073741824.0);
+    }
     void kv_ensure(int upto) {
 #if defined(STRATA_USE_HIP)
         if (!elastic_kv || elastic_failed) return;
@@ -666,6 +715,7 @@ struct Engine {
         }
         size_t tot = 0;
         for (auto& b : ekv) tot += b.mapped_bytes();
+        kv_lend_for_growth(tot);
         if (tot >= ekv_logged + (256u << 20)) {
             ekv_logged = tot;
             size_t fb = 0, tb = 0;
@@ -684,6 +734,8 @@ struct Engine {
         size_t tot = 0;
         for (auto& b : ekv) tot += b.mapped_bytes();
         for (auto& b : ekv) b.trim(0);
+        kv_restore_elastic(tot);
+        elastic_mapped_prev = 0;
         if (tot) {
             size_t fb = 0, tb = 0;
             cudaMemGetInfo(&fb, &tb);
@@ -711,6 +763,8 @@ struct Engine {
             if (ekv[i].mapped_bytes() > want) ekv[i].trim(want);
         }
         for (auto& b : ekv) after += b.mapped_bytes();
+        if (after < before) kv_restore_elastic(before - after);
+        elastic_mapped_prev = after;
         if (after < before) {
             ekv_logged = after;
             std::fprintf(stderr, "[kv] trim-to-pos %d: KV unmapped %.3f GiB (mapped now %.3f GiB)\n", tokens, (before - after) / 1073741824.0, after / 1073741824.0);
