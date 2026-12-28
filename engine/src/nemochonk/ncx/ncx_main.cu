@@ -1508,7 +1508,29 @@ void Engine::setup_experts() {
     size_t budget_total = tb;
     if (vram_cap_gib > 0) budget_total = std::min<size_t>(tb, (size_t)(vram_cap_gib * 1073741824.0));
     const size_t reserve = (size_t)(acfg.reserve_gib * 1073741824.0) + (size_t)((vision_gib_plan + mtp_gib_plan) * 1073741824.0);
-    const size_t avail = budget_total > used_now + reserve ? budget_total - used_now - reserve : 0;
+    size_t avail = budget_total > used_now + reserve ? budget_total - used_now - reserve : 0;
+    // The elastic reservation is VA only until its chunks map: hold that future growth out of the pool
+    // budget, exactly as plan() counts it, or the pool is sized into VRAM the KV will need mid-run
+    // (map failures and GEMM-workspace OOM with the card full).
+#if defined(STRATA_USE_HIP)
+    if (elastic_kv && avail > 0) {
+        size_t unmapped = 0;
+        for (auto& b : ekv) unmapped += b.reserved_bytes() - b.mapped_bytes();
+        unmapped = std::min(unmapped, avail);
+        if (unmapped) {
+            avail -= unmapped;
+            std::fprintf(stderr, "[ncx] elastic KV: %.2f GiB of the pool budget held for unmapped KV chunks\n", unmapped / 1073741824.0);
+        }
+    }
+#else
+    if (kv_elastic && avail > 0) {
+        const size_t unmapped = std::min(kv_arena.reserved_bytes() - kv_arena.mapped_bytes(), avail);
+        if (unmapped) {
+            avail -= unmapped;
+            std::fprintf(stderr, "[ncx] elastic KV: %.2f GiB of the pool budget held for unmapped KV chunks\n", unmapped / 1073741824.0);
+        }
+    }
+#endif
     uint32_t max_slab = 0;
     for (auto& x : pack.experts) max_slab = std::max(max_slab, x.bytes);
     tier.slot_bytes = max_slab;
