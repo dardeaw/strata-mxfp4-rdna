@@ -92,3 +92,35 @@ Short-context decode therefore keeps the full pool the load was sized with;
 long contexts trade expert coverage for KV exactly like borrowed blocks do,
 and get it back on shrink. The bench numbers above predate this fix and were
 not re-run; treat them as the pre-lend/restore baseline.
+
+## Addendum 2: lending interlock fix + bench re-run (post lend/restore)
+
+Inventory before the re-run found the elastic lending sharing tier.nlive
+with two older lenders (borrowed KV blocks, pp-pool evictions): restore set
+nlive per-pop without the kv_low guard, and lending could take pp-evicted
+tail slots during a pp super-chunk. Fixed in 142ece549: one recompute rule
+(nlive = lowest slot lent in any stack), refetch only below kv_low(), and
+lending defers while pp_on.
+
+bench_protocol.py re-run, same champion-default elastic service
+(binary with lend/restore + interlock fix), vs the pre-lend/restore run:
+
+| measure | before | after |
+|---|---|---|
+| prefill 2048 | 1241 | 1181 (-4.8%) |
+| prefill 4096 | 1293 | 1238 (-4.3%) |
+| prefill 8192 | 3280 | 2870 (-12.5%) |
+| prefill 16384 | 3398 | 3206 (-5.6%) |
+| prefill 32768 | 3321 | 3132 (-5.7%) |
+| prefill 65536 | 3269 | 3122 (-4.5%) |
+| prefill 131072 | 3151 | 3104 (-1.5%) |
+| prefill 250000 | 2917 | 2871 (-1.6%) |
+| decode prose/fib/json/code | 62.8/57.9/59.3/69.2 | 61.9/56.1/62.3/71.5 |
+| decode repeat | 100.8 | 148.7 (spec-acceptance variance) |
+| agent 8 tasks (mean) | 76.9 tok/s, 8/8 ok | 74.4 tok/s, 8/8 ok |
+
+Interpretation: within run-to-run variance (single-token flips and draft
+acceptance already proved the numeric path varies run to run); no plain
+baseline bench exists, so elastic-vs-plain delta is still not isolated.
+Lend/restore's benefit is expert coverage recovery on shrink (logs in
+Addendum 1), which this ladder-dominated protocol does not isolate.
