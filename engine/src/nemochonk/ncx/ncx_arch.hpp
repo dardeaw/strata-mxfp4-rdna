@@ -316,7 +316,7 @@ inline void arch_champion_defaults(ArchClass cls) {
         "NCX_HEAT_MARGIN", "NCX_VICTIM_LFU", "NCX_CPU_EXPERTS", "NCX_SPEC_CPU",
     };
     static const char* kValues[] = {
-        "1", "3", "1", "1", "1", "32768", "1", "192",
+        "1", "3", "1", "1", "1", "131072", "1", "192",
         "1", "1", "7", "1", "1", "1", "16", "1",
     };
     static_assert(sizeof(kNames) / sizeof(kNames[0]) ==
