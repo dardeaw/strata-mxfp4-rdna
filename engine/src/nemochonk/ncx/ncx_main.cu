@@ -241,8 +241,10 @@ struct Engine {
     ncx::Pack pack;
     ncx::Pack* P = &pack;  // pack the up_* loaders read from (swapped to the DMTP5 pack while it loads)
     int max_ctx = 8192, Tmax = 512;
-    ncx::KvArena kv_arena;      // elastic KV (NCX_ELASTIC_KV=1): mapped as the context grows, unmapped by reset()
+#if !defined(STRATA_USE_HIP)
+    ncx::KvArena kv_arena;      // elastic KV (NCX_ELASTIC_KV=1, CUDA builds): mapped as the context grows, unmapped by reset()
     bool kv_elastic = false;
+#endif
     int kv_res_cap = 0;         // --kv-resident N when 0 < N < max_ctx (0 = plain full VRAM KV)
     size_t kv_logged = 0;
     cudaStream_t st = nullptr;
@@ -685,6 +687,25 @@ struct Engine {
 #endif
     }
 
+    // The one elastic KV implementation per platform (HIP: ElasticBuf chunks; CUDA: the KvArena VMM):
+    // logging reads the mapped size through here so callers do not name either store.
+    size_t elastic_mapped_bytes() const {
+#if defined(STRATA_USE_HIP)
+        size_t t = 0;
+        for (const auto& b : ekv) t += b.mapped_bytes();
+        return t;
+#else
+        return kv_arena.mapped_bytes();
+#endif
+    }
+    bool elastic_on() const {
+#if defined(STRATA_USE_HIP)
+        return elastic_kv;
+#else
+        return kv_elastic;
+#endif
+    }
+
     const ncx::Tensor* tensor(const std::string& n) {
         if (auto* t = P->find(n)) return t;
         if (auto* t = P->find("model." + n)) return t;
@@ -1044,12 +1065,14 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     Tmax = tmax;
     double t0 = now_s();
     std::string err;
+#if !defined(STRATA_USE_HIP)
     if (std::getenv("NCX_ELASTIC_KV")) {
         CK(cudaSetDevice(0));
         kv_elastic = kv_arena.init(0, (size_t)ctx);
         std::fprintf(stderr, "[ncx] elastic KV %s (granule %.1f MiB)\n", kv_elastic ? "ON" : "unavailable: CUDA VMM not supported here, using a fixed allocation",
                      kv_arena.granule() / 1048576.0);
     }
+#endif
     if (!pack.open(path, err)) {
         std::fprintf(stderr, "open %s: %s\n", path.c_str(), err.c_str());
         return false;
@@ -1220,16 +1243,19 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                 d.kn_w = up_bf16(p + "attention.indexer.k_norm.weight", 1, IDX_HD);
                 d.kn_b = up_bf16(p + "attention.indexer.k_norm.bias", 1, IDX_HD);
                 d.idx_wp = up_bf16(p + "attention.indexer.weights_proj.weight", IDX_HEADS, H);
+#if !defined(STRATA_USE_HIP)
                 if (kv_elastic) {
                     d.kc = (bf16*)kv_arena.add((size_t)ATT_HD * 2);
                     d.vc = (bf16*)kv_arena.add((size_t)ATT_HD * 2);
                     d.ikc = (bf16*)kv_arena.add((size_t)IDX_HD * 2);
                     if (!d.kc || !d.vc || !d.ikc) { std::fprintf(stderr, "elastic KV: address reservation failed\n"); return false; }
+                } else
+#endif
 #if defined(STRATA_USE_HIP)
-                } else if (const int res_tokens = elastic_cap > 0 ? elastic_cap : g_kv_resident; res_tokens > 0 && res_tokens < max_ctx) {
+                if (const int res_tokens = elastic_cap > 0 ? elastic_cap : g_kv_resident; res_tokens > 0 && res_tokens < max_ctx) {
                     kv_res_cap = res_tokens;
 #else
-                } else if (g_kv_resident > 0 && g_kv_resident < max_ctx) {
+                if (g_kv_resident > 0 && g_kv_resident < max_ctx) {
                     kv_res_cap = g_kv_resident;
 #endif
                     d.kc_res = kv_alloc((size_t)kv_res_cap * ATT_HD, ATT_HD, &bytes_state);
@@ -2374,6 +2400,7 @@ void Engine::reset() {
 #if defined(STRATA_USE_HIP)
     elastic_failed = false;  // the resident pointers (if any) were restored above and kv_trim unmapped the buffers: map again on the next forward
 #endif
+#if !defined(STRATA_USE_HIP)
     if (kv_elastic) {  // the context is empty again: give the KV memory back
         const size_t before = kv_arena.mapped_bytes();
         kv_arena.shrink(0);
@@ -2385,6 +2412,7 @@ void Engine::reset() {
                          kv_arena.mapped_bytes() / 1073741824.0, (tb - fb) / 1073741824.0);
         }
     }
+#endif
 }
 
 void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
@@ -2696,6 +2724,7 @@ void Engine::forward(const int* ids, int T) {
     static const bool fwd_time = std::getenv("NCX_FWD_TIME") != nullptr;
     static cudaEvent_t ea = nullptr, eb = nullptr;
     if (fwd_time && T == 1) { if (!ea) { cudaEventCreate(&ea); cudaEventCreate(&eb); } cudaEventRecord(ea, st); }
+#if !defined(STRATA_USE_HIP)
     if (kv_elastic) {
         if (!kv_arena.ensure((size_t)(pos + T))) { std::fprintf(stderr, "elastic KV: out of memory growing to %d tokens\n", pos + T); std::exit(5); }
         const size_t m = kv_arena.mapped_bytes();
@@ -2707,6 +2736,7 @@ void Engine::forward(const int* ids, int T) {
                          kv_arena.reserved_bytes() / 1073741824.0, (tb - fb) / 1073741824.0);
         }
     }
+#endif
     pmark("start");
     kv_ensure(pos + T);
     if (peer) peer->begin_token(T, CLAMP);  // direct mode: the peer card runs the whole step as one graph, handshakes by mailbox
@@ -3678,7 +3708,7 @@ int main(int argc, char** argv) {
             size_t fb = 0, tb = 0;
             ncx_mem_info(&fb, &tb);
             std::fprintf(stderr, "[long] %s at pos %d: KV mapped %.3f GiB (elastic %s), device used %.2f GiB of %.2f GiB\n", what, at,
-                         e.kv_arena.mapped_bytes() / 1073741824.0, e.kv_elastic ? "on" : "off", (tb - fb) / 1073741824.0, tb / 1073741824.0);
+                         e.elastic_mapped_bytes() / 1073741824.0, e.elastic_on() ? "on" : "off", (tb - fb) / 1073741824.0, tb / 1073741824.0);
         };
         std::string res = "[";
         e.reset();
@@ -3727,7 +3757,7 @@ int main(int argc, char** argv) {
             ncx_mem_info(&fb, &tb);
             char buf[512];
             std::snprintf(buf, sizeof buf, "%s{\"ctx\":%d,\"prefill_segment_tokens\":%d,\"prefill_s\":%.1f,\"prefill_tok_s\":%.1f,\"decode_tok_s\":%.2f,\"kv_mapped_gib\":%.3f,\"device_used_gib\":%.2f}",
-                          res.size() > 1 ? "," : "", sz, seg_tokens, dt, seg_tokens / dt, gen_n / ddt, e.kv_arena.mapped_bytes() / 1073741824.0, (tb - fb) / 1073741824.0);
+                          res.size() > 1 ? "," : "", sz, seg_tokens, dt, seg_tokens / dt, gen_n / ddt, e.elastic_mapped_bytes() / 1073741824.0, (tb - fb) / 1073741824.0);
             res += buf;
             if (!out.empty()) { std::ofstream o(out); o << res << "]\n"; }
         }

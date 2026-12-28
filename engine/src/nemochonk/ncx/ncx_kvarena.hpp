@@ -6,21 +6,10 @@
 // context in both directions (the shrink happens in reset()). The kernels see one contiguous pointer per tensor.
 #pragma once
 #if defined(STRATA_USE_HIP)
-// AMD: the CUDA driver VMM API is not available. HIP builds use ncx_elastic_hip.hpp (ElasticBuf, NCX_ELASTIC_KV=1, self-tested: off where the chunks alias,
-// i.e. TheRock 10.2 on Windows); this stub keeps the engine code that talks to a KvArena compiling and always reports "unavailable".
-#include <cstddef>
-namespace ncx {
-class KvArena {
-public:
-    bool init(int, size_t) { return false; }
-    size_t granule() const { return 0; }
-    void* add(size_t) { return nullptr; }
-    bool ensure(size_t) { return true; }
-    void shrink(size_t) {}
-    size_t mapped_bytes() const { return 0; }
-    size_t reserved_bytes() const { return 0; }
-};
-}  // namespace ncx
+// HIP builds do not use this file: their one elastic KV implementation is ncx::ElasticBuf
+// (ncx_elastic_hip.hpp, hipMemAddressReserve + 2 MiB chunks, self-tested for chunk aliasing;
+// a failed self-test or reservation falls back to plain allocation and says so in the log).
+// KvArena below is the CUDA driver VMM implementation and is compiled only for CUDA builds.
 #else
 #include <cuda.h>
 #include <cuda_runtime.h>
