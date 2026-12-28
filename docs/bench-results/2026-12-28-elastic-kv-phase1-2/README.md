@@ -31,7 +31,7 @@ Additional fixes found by testing:
 
 | # | Item | Result |
 |---|---|---|
-| 2.1 | Trim-to-pos (NCX_ELASTIC_KV_TRIM=1; default retain high-water) | PASS — `[kv] trim-to-pos 4096: KV unmapped 0.047 GiB (mapped now 0.156 GiB)` on a 9130→4096-token context switch |
+| 2.1 | Trim-to-pos (NCX_ELASTIC_KV_TRIM=1; default retain high-water) + expert-slot lend/restore | PASS — see Addendum: growth lends coldest expert slots, shrink restores and re-fetches them |
 | 2.2 | RDNA4 champion defaults: NCX_ELASTIC_KV=1 + NCX_ELASTIC_KV_MAX_GIB=4.0; cap overrides NCX_KV_RESIDENT (logged) | PASS — fresh start with no NCX_ELASTIC_KV* env: `elastic KV cap 4.000 GiB = 419430 tokens`, resident 419430, mux on |
 | 2.3 | Telemetry: [kv] lines carry mapped GiB / cap / spill count / map-fail count | PASS — e.g. `KV mapped X GiB of cap Y GiB (spills N, map fails M)`; reset line carries cumulative counters |
 | 2.4 | Parity matrix (below) | PASS except D2 cache-hit field (see notes) |
@@ -73,3 +73,22 @@ Notes / limits:
 - Windows/HRX verification (Phase 2 dual-OS in the plan): self-test fallback protects aliasing platforms; not run here.
 - CUDA build of the KvArena path: unchanged code behind #if !STRATA_USE_HIP, not compiled on this AMD host.
 - No push/tag: per dispatch, push only on explicit instruction.
+
+## Addendum: lend/restore completes 2.1 (post-bench, commit 0c5e0f656)
+
+The bench above ran before this completion: trim-to-pos unmapped chunks but
+the expert pool never got the VRAM back (pool was sized once at load with the
+elastic growth held out, so short contexts permanently lost expert coverage).
+Now, as the elastic mapping grows, kv_ensure lends the coldest expert slots
+accounting-wise (same tail-lending blk_alloc uses); kv_trim/kv_trim_to restore
+them and re-fetch their experts on stc. Measured (.67, cap 1 GiB, pp off):
+
+- LONG9130: `[kv] elastic KV mapped 0.125 GiB: lent 41 expert slots (0.13 GiB) to KV growth`, then 11, then 16 more slots (0.21 GiB total lent)
+- PREFIX380 restore at 4096: `[kv] trim-to-pos 4096: KV unmapped 0.047 GiB` + `[kv] elastic KV shrank: restored 0.05 GiB of expert slots`
+- Next request reset: `[kv] elastic KV shrank: restored 0.16 GiB of expert slots (lent now 0.00 GiB)`
+- MUX1 (parallel 4, cap 1 GiB): SHORT + LONG2 (5029 tokens) both ok through lend/restore cycles; outputs recorded in the test run.
+
+Short-context decode therefore keeps the full pool the load was sized with;
+long contexts trade expert coverage for KV exactly like borrowed blocks do,
+and get it back on shrink. The bench numbers above predate this fix and were
+not re-run; treat them as the pre-lend/restore baseline.
