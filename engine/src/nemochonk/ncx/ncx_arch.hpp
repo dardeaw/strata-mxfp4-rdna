@@ -314,10 +314,11 @@ inline void arch_champion_defaults(ArchClass cls) {
         "NCX_WY_B16",   "NCX_KV_RESIDENT", "NCX_PP_DEFER", "NCX_PP_STAGE",
         "NCX_TRUNK_I8", "NCX_MX_SPEC",  "NCX_GEMM_V",   "NCX_POOL_HEAT",
         "NCX_HEAT_MARGIN", "NCX_VICTIM_LFU", "NCX_CPU_EXPERTS", "NCX_SPEC_CPU",
+        "NCX_MUX_PARK_MIB",
     };
     static const char* kValues[] = {
-        "1", "3", "1", "1", "1", "131072", "1", "192",
-        "1", "1", "7", "1", "1", "1", "16", "1",
+        "1", "3", "1", "1", "1", "32768", "1", "192",
+        "1", "1", "7", "1", "1", "1", "16", "1", "5632",
     };
     static_assert(sizeof(kNames) / sizeof(kNames[0]) ==
                       sizeof(kValues) / sizeof(kValues[0]),

@@ -3119,7 +3119,7 @@ int main(int argc, char** argv) {
     std::string model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file;
     bool info_kv = false;
     bool vision_gpu = false;
-    int gen = 0, max_prompts = 1 << 30, ctx = 8192, tmax = -1, first = 0;
+    int gen = 0, max_prompts = 1 << 30, ctx = 258048, tmax = -1, first = 0;
     double vram_cap = 0, ram_gib_arg = -1, plan_total = 0, vram_cap1 = 0, peer_share0_arg = -1;
     int peer_dev_arg = -1;
     bool peer_staged_arg = false;
