@@ -370,14 +370,13 @@ struct Engine {
     bool kv_fit(int need);         // false: no room (kv_multi only)
     // ---- mixed batch (ncx_mux.inc): one decode step for several sequences. The router, the experts, the feed-forward and every projection of a mixer run on all rows at once;
     // the convolution + recurrence (GDP) and the K/V append + indexer + attention (DSA) run per sequence on its own state.
-    struct SeqG { bf16 *q = nullptr, *k = nullptr, *v = nullptr; float* ssm = nullptr; };
+    struct SeqG { bf16 *q = nullptr, *k = nullptr, *v = nullptr; float* ssm = nullptr; bf16 *q_hist = nullptr, *k_hist = nullptr, *v_hist = nullptr; float* ssm_hist = nullptr; };
     struct SeqD { bf16 *kc = nullptr, *vc = nullptr, *ikc = nullptr; };
     struct SeqState { std::vector<SeqG> g; std::vector<SeqD> d; int pos = 0; };  // by layer index
     struct MuxRun { SeqState* s; int row, t; };
     const std::vector<MuxRun>* mux = nullptr;
     void run_gdp_mux(Layer& l, int T);
-    void run_dsa_mux(Dsa& d, size_t li, int T, const std::vector<MuxRun>& runs);
-    const std::vector<MuxRun>* mtp_runs = nullptr;  // mtp_forward: rows of several sequences, each on its own cells (d[0] of its state)
+    void run_dsa_mux(Layer& l, int T);
     int pp_begin(int n_tokens, int tmax);  // returns the chunk size the caller should use for a prefill of n_tokens rows (Tmax when the borrow is not possible / not useful)
     void pp_end();
     int* h_cpidx_pin = nullptr;     // pinned CPU-expert pair indices (a pageable cudaMemcpyAsync is synchronous on HIP)
@@ -938,6 +937,7 @@ struct Engine {
     } mtp;
     bool load_dmtp(const std::string& path);
     void mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* slot_off, bool commit);
+    void mtp_forward_mux(const int* tok, const bf16* hidden, int N, const std::vector<MuxRun>& mtp_runs, const bf16* slot_off);
     void argmax_rows(int n, int* out);
     int spec_generate(const std::vector<int>& prompt, int max_new, std::vector<int>& out, bool use_spec);
 
@@ -999,19 +999,6 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         ncx_mem_info(&fb0, &tb0);
         if (!arch_ready) { ncx::detect_arch(0, arch); acfg = ncx::arch_table(arch.cls); ncx::arch_vram_rules(acfg, arch); ncx::arch_apply_env(acfg);
 #if defined(STRATA_USE_HIP)
-            if (arch.cls != ncx::ArchClass::RDNA4) {  // kernels with a gfx12 body only: an empty kernel would leave stale output, so these switches are dropped here
-                auto set_env = [](const char* k, const char* v) {
-#if defined(_WIN32)
-                    _putenv_s(k, v);
-#else
-                    setenv(k, v, 1);
-#endif
-                };
-                for (const char* v : {"NCX_GRP_FP8", "NCX_EXPERT_IU4"})
-                    if (std::getenv(v)) { std::fprintf(stderr, "[ncx] %s needs an RDNA4 card: ignored\n", v); set_env(v, ""); }
-                const char* gv = std::getenv("NCX_GEMM_V");
-                if (!gv || std::atoi(gv) != 7) set_env("NCX_GEMM_V", "7");  // the INT8 trunk kernel with a gfx11 body that fits its registers
-            }
             if (arch.cls == ncx::ArchClass::RDNA4) {  // RX 9070 measured (2026-12-21): pool prefill chunk 4096 + heat admission are worth ~2x pp vs the HIP defaults (1316 -> 2400+ tok/s at pp8192)
                 if (!std::getenv("NCX_PP_CHUNK")) pp_max = 4096;
                 if (!std::getenv("NCX_POOL_HEAT")) pool_heat = true;
@@ -1081,12 +1068,11 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     emb_row_bytes = (size_t)ncx::matrix_bytes(embed_t->code, 1, H);
     emb_host.assign(pack.ptr(*embed_t), pack.ptr(*embed_t) + embed_t->bytes);  // the embedding table stays in RAM (rows are gathered per token)
     {
-        // needs the compact INT8 expert kernels (NCX_GRP_I8=3) 
+        // needs the compact INT8 expert kernels (NCX_GRP_I8=3) of the RDNA4 path
         const char* gi = std::getenv("NCX_GRP_I8");
         const char* iu4 = std::getenv("NCX_EXPERT_IU4");
         const char* sv = std::getenv("NCX_PP_SUPER");
-        const bool i8_card = arch.cls == ncx::ArchClass::RDNA4 || arch.cls == ncx::ArchClass::RDNA3 || arch.cls == ncx::ArchClass::RDNA35;
-        const bool ok = i8_card && gi && (std::atoi(gi) & 3) == 3 && !(iu4 && std::atoi(iu4) != 0) && !std::getenv("NCX_I8_W1");
+        const bool ok = arch.cls == ncx::ArchClass::RDNA4 && gi && (std::atoi(gi) & 3) == 3 && !(iu4 && std::atoi(iu4) != 0) && !std::getenv("NCX_I8_W1");
         ncx::g_xbig = ok && !std::getenv("NCX_NO_XBIG");
         pp_super = ncx::g_xbig ? std::max(1, sv ? std::atoi(sv) : 8) : 1;
     }
@@ -2400,30 +2386,31 @@ void Engine::run_gdp_mux(Layer& l, int T) {
     for (const MuxRun& r : *mux) {
         const SeqG& q = r.s->g[li];
         const size_t o = (size_t)r.row;
-        const bool rec = record_hist && T <= HIST_SLOTS && r.t > 1 && g.ssm_hist != nullptr;  // the runs share the history: row r of the step is its slot r
+        const bool rec = (r.t > 1 && r.t <= HIST_SLOTS && q.ssm_hist != nullptr);
         nc_gdp_conv1d_silu_qkv(d_gdp_q + o * DQ, d_gdp_qc + o * DQ, q.q, g.conv_w, DQ, d_gdp_k + o * DK, d_gdp_kc + o * DK, q.k, g.conv_w + (size_t)DQ * 4, DK, d_gdp_v + o * DV,
-                               d_gdp_vc + o * DV, q.v, g.conv_w + (size_t)(DQ + DK) * 4, DV, r.t, st, rec ? g.q_hist + o * DQ * 3 : nullptr,
-                               rec ? g.k_hist + o * DK * 3 : nullptr, rec ? g.v_hist + o * DV * 3 : nullptr);
+                               d_gdp_vc + o * DV, q.v, g.conv_w + (size_t)(DQ + DK) * 4, DV, r.t, st, rec ? q.q_hist : nullptr, rec ? q.k_hist : nullptr, rec ? q.v_hist : nullptr);
         nc_gdp_recurrence(d_gdp_qc + o * DQ, d_gdp_kc + o * DK, d_gdp_vc + o * DV, d_gdp_decay + o * DD, d_gdp_beta + o * DB, g.A_log, g.dt_bias, q.ssm, d_gdp_o + o * DG, r.t,
-                          GDP_HEADS, GDP_QK, GDP_V, GDP_HH, -1e30f, st, rec ? g.ssm_hist + o * GDP_HEADS * GDP_V * GDP_QK : nullptr, false, false);
+                          GDP_HEADS, GDP_QK, GDP_V, GDP_HH, -1e30f, st, rec ? q.ssm_hist : nullptr, false, false);
     }
     nc_gdp_o_norm_gated(d_gdp_o, d_gdp_gate, g.o_norm, d_gdp_onorm, T, GDP_HEADS, GDP_V, EPS, st);
 }
 
-void Engine::run_dsa_mux(Dsa& d, size_t li, int T, const std::vector<MuxRun>& runs) {
+void Engine::run_dsa_mux(Layer& l, int T) {
+    Dsa& d = l.dsa;
+    const size_t li = (size_t)(&l - L.data());
     qlin(d.wq, d_normed, T, d_dsa_q);
     nc_bf16_linear(cb, d_normed, d.wk, d_dsa_k, T, ATT_HD, H, st);
     nc_bf16_linear(cb, d_normed, d.wv, d_dsa_v, T, ATT_HD, H, st);
     nc_bf16_linear(cb, d_normed, d.idx_wk, d_idx_k, T, IDX_HD, H, st);
     nc_layernorm_bf16(d_idx_k, d.kn_w, d.kn_b, d_idx_kn, T, IDX_HD, DSA_EPS, st);
     bool any_sparse = false;
-    for (const MuxRun& r : runs) any_sparse |= r.s->pos + r.t > DSA_TOPK;
+    for (const MuxRun& r : *mux) any_sparse |= r.s->pos + r.t > DSA_TOPK;
     if (any_sparse) {
         nc_bf16_linear(cb, d_normed, d.idx_wp, d_idx_w, T, IDX_HEADS, H, st);
         nc_layernorm_bf16(d_normed, d.qn_w, d.qn_b, d_idx_qin, T, H, DSA_EPS, st);
         nc_bf16_linear(cb, d_idx_qin, d.idx_wq_b, d_idx_q, T, IDX_HEADS * IDX_HD, H, st);
     }
-    for (const MuxRun& r : runs) {
+    for (const MuxRun& r : *mux) {
         const SeqD& c = r.s->d[li];
         const size_t o = (size_t)r.row;
         const int p0 = r.s->pos;
@@ -2625,7 +2612,7 @@ void Engine::forward(const int* ids, int T) {
     auto mixer_body = [&](Layer& l) {
         if ((dbgp & 4) && l.mixer == 1) return;
         nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, T, H, R, EPS, st, false, nullptr);
-        if (mux) { if (l.mixer == 1) run_gdp_mux(l, T); else run_dsa_mux(l.dsa, (size_t)(&l - L.data()), T, *mux); }
+        if (mux) { if (l.mixer == 1) run_gdp_mux(l, T); else run_dsa_mux(l, T); }
         else if (l.mixer == 1) run_gdp(l, T, true);
         else run_dsa(l.dsa, pos, T, true);
         if (rd_wait) CK(cudaStreamWaitEvent(st, ev_rd, 0));  // the routed branch has finished reading the streams

@@ -5,7 +5,7 @@
 //
 // One request alone runs exactly the code of the plain serve loop: full prefill chunks, speculative decode, the resident K/V and every expert slot. A second request gets a slot when it
 // arrives: ~30 MiB of recurrent state (allocated once, from the free VRAM) and a K/V block borrowed from the coldest expert slots, given back when the request ends.
-//   decode    all decoding requests advance in ONE forward (Engine::mux): one token each, plus the drafts (MTP, history, prediction) that are worth their rows
+//   decode    all decoding requests advance one token per step in ONE forward (Engine::mux)
 //   prefill   the request with the least prefill time so far goes next, in chunks of at most NCX_MUX_CHUNK rows while anybody else is active
 //   both      after a prefill chunk the decoding requests get NCX_MUX_SHARE times its duration
 // A conversation that leaves a mux slot is kept in host RAM (NCX_MUX_PARK_MIB, default 1024), so its next turn still reuses the prefix.
@@ -19,15 +19,22 @@ struct MuxConv {                 // a conversation: the tokens whose K/V is held
     std::vector<NcxCkpt> cks;
     std::vector<uint8_t> kv;     // host copy of the cells [0, live.size()) (parked conversations only)
     uint64_t used = 0;
-    std::vector<uint8_t> mkv;    // ... and of its first `mn` MTP cells
-    int mn = 0;
-    int id = 0;                  // < 0: held for the running request -id
+    int id = 0;                  // for the owner of the MTP cells
 };
 
 struct MuxSlot {                 // what a sequence needs on the GPU; slot 0 is the resident one
     bool ready = false;
     std::vector<Engine::SeqG> g;
     NcRollbackDesc* d_rb = nullptr;
+    NcRollbackDesc* d_spec_rb = nullptr;
+    bool spec_hist_ready = false, spec_hist_failed = false;
+    std::array<double, 8> joint_chain{0.7, 0.5, 0.35, 0.25, 0.17, 0.12, 0.08, 0.05};
+    int joint_probe_every = 4, joint_skip_streak = 0;
+    static constexpr int kMuxMtpCap = 4096;
+    Engine::SeqD mtp_d;
+    bf16* mtp_h_prev = nullptr;
+    int mtp_pos = 0;
+    bool mtp_h_ready = false, mtp_alloc_done = false, mtp_alloc_failed = false;
     // position and K/V place while another slot is active
     int pos = 0, cap = 0;
     size_t blk = Engine::NO_BLK;
@@ -35,9 +42,6 @@ struct MuxSlot {                 // what a sequence needs on the GPU; slot 0 is 
     std::vector<Engine::SeqD> d;
     MuxConv conv;
     int req = -1;                // running request, -1 idle
-    // the drafter: its last hidden, and the part [mbase, mbase + mcap) of the MTP cells that is this sequence's (mcap 0: none)
-    bf16* h_prev = nullptr;
-    int mbase = 0, mcap = 0, mpos = 0;
 };
 
 struct MuxReq {
@@ -92,7 +96,7 @@ struct Mux {
     std::vector<MuxSlot> S;
     std::map<int, MuxReq> R;     // by arrival number
     std::vector<MuxConv> parked;
-    int seq = 0, conv_seq = 0, act = 0;
+    int seq = 0, conv_seq = 0, act = 0, mtp_conv = -1, mtp_pos = 0;
     uint64_t clock = 0;
     const bool mtp_loaded, cpu_base;
     std::unique_ptr<Spec2> proto;
@@ -103,11 +107,6 @@ struct Mux {
     int chunk_max = 4096;
     double share = 0.5, solo_since = 0;
     std::vector<float> rows;
-    bf16 *mk = nullptr, *mv = nullptr, *mik = nullptr, *hid = nullptr;  // the MTP cells of every slot (one allocation of max_ctx cells); hidden rows of a drafter step
-    NcRollbackDesc* d_desc = nullptr;
-    std::vector<NcRollbackDesc> h_desc;
-    // measured cost of a step of n requests: `base` ms with one row each, `slope` ms per draft row
-    struct Cost { double base = 0, slope = 0, gain = 1.1; int nb = 0, ns = 0; uint64_t step = 0, last = 0; } cost[HIST_SLOTS + 1];
 
     Mux(Engine& en, int tm, int n, int ck, bool pc, NcxVision* v)
         : e(en), tmax(tm), N(n), max_ck(ck), prefix_cache(pc), vis(v), S((size_t)n), mtp_loaded(en.mtp.loaded), cpu_base(en.cpu_experts_on) {
@@ -125,16 +124,7 @@ struct Mux {
             if (l.mixer == 2) { h.d[i] = {l.dsa.kc, l.dsa.vc, l.dsa.ikc}; cell += (size_t)(2 * ATT_HD + IDX_HD) * 2; }
         }
         h.conv.id = ++conv_seq;
-        rows.resize((size_t)std::max(N, HIST_SLOTS) * VOCAB);
-        if (e.mtp.n_rb > 0) CK(cudaMalloc(&d_desc, (size_t)HIST_SLOTS * (size_t)e.mtp.n_rb * sizeof(NcRollbackDesc)));
-        if (mtp_loaded) {
-            const Dsa& d = e.mtp.l.dsa;
-            mk = d.kc; mv = d.vc; mik = d.ikc;
-            bf16* hb = nullptr;
-            CK(cudaMalloc(&hb, (size_t)N * H * 2));
-            CK(cudaMalloc(&hid, (size_t)HIST_SLOTS * H * 2));
-            for (int i = 0; i < N; ++i) S[(size_t)i].h_prev = hb + (size_t)i * H;
-        }
+        rows.resize((size_t)N * VOCAB);
         proto.reset(new Spec2(e));
     }
 
@@ -152,6 +142,85 @@ struct Mux {
     void flush() { if (!out.empty()) { std::fwrite(out.data(), 1, out.size(), stdout); std::fflush(stdout); out.clear(); } }
 
     // ---- slots ------------------------------------------------------------------------------------------------
+    bool ensure_mtp_slot(int i) {
+        MuxSlot& s = S[(size_t)i];
+        if (s.mtp_alloc_done) return !s.mtp_alloc_failed;
+        if (!e.mtp.loaded) { s.mtp_alloc_failed = true; s.mtp_alloc_done = true; return false; }
+        const size_t kc_b = (size_t)MuxSlot::kMuxMtpCap * ATT_HD * 2;
+        const size_t ik_b = (size_t)MuxSlot::kMuxMtpCap * IDX_HD * 2;
+        const size_t hp_b = (size_t)H * 2;
+        uint8_t* p = nullptr;
+        if (cudaMalloc(&p, kc_b * 2 + ik_b + hp_b + 1024) != cudaSuccess) {
+            (void)cudaGetLastError();
+            s.mtp_alloc_failed = true;
+            s.mtp_alloc_done = true;
+            return false;
+        }
+        auto take = [&](size_t b) { uint8_t* q = p; p += (b + 255) & ~(size_t)255; return q; };
+        s.mtp_d.kc = (bf16*)take(kc_b);
+        s.mtp_d.vc = (bf16*)take(kc_b);
+        s.mtp_d.ikc = (bf16*)take(ik_b);
+        s.mtp_h_prev = (bf16*)take(hp_b);
+        s.mtp_pos = 0;
+        s.mtp_h_ready = false;
+        s.mtp_alloc_done = true;
+        return true;
+    }
+
+    bool ensure_spec_hist(int i) {
+        MuxSlot& s = S[(size_t)i];
+        if (s.spec_hist_ready) return true;
+        if (s.spec_hist_failed) return false;
+        if (i == 0) {
+            if (!e.mtp.d_rb) { s.spec_hist_failed = true; return false; }
+            for (size_t k = 0; k < e.L.size(); ++k) {
+                if (e.L[k].mixer != 1) continue;
+                const Gdp& l = e.L[k].gdp;
+                if (!l.ssm_hist) { s.spec_hist_failed = true; return false; }
+                s.g[k].q_hist = l.q_hist;
+                s.g[k].k_hist = l.k_hist;
+                s.g[k].v_hist = l.v_hist;
+                s.g[k].ssm_hist = l.ssm_hist;
+            }
+            s.d_spec_rb = e.mtp.d_rb;
+            s.spec_hist_ready = true;
+            return true;
+        }
+        size_t per_conv = (size_t)HIST_SLOTS * (DQ + DK + DV) * 3 * 2 + 1024;
+        size_t per_ssm = (size_t)HIST_SLOTS * GDP_HEADS * GDP_V * GDP_QK * 4 + 256;
+        size_t n = 0;
+        for (auto& l : e.L) n += l.mixer == 1;
+        uint8_t* p = nullptr;
+        if (cudaMalloc(&p, (per_conv + per_ssm) * n + 256) != cudaSuccess) {
+            (void)cudaGetLastError();
+            s.spec_hist_failed = true;
+            return false;
+        }
+        std::vector<NcRollbackDesc> desc;
+        auto take = [&](size_t b) { uint8_t* q = p; p += (b + 255) & ~(size_t)255; return q; };
+        for (size_t k = 0; k < e.L.size(); ++k) {
+            if (e.L[k].mixer != 1) continue;
+            Engine::SeqG& g = s.g[k];
+            g.q_hist = (bf16*)take((size_t)HIST_SLOTS * DQ * 3 * 2);
+            g.k_hist = (bf16*)take((size_t)HIST_SLOTS * DK * 3 * 2);
+            g.v_hist = (bf16*)take((size_t)HIST_SLOTS * DV * 3 * 2);
+            g.ssm_hist = (float*)take((size_t)HIST_SLOTS * GDP_HEADS * GDP_V * GDP_QK * 4);
+            desc.push_back({g.q, g.q_hist, (unsigned long long)DQ * 3 * 2});
+            desc.push_back({g.k, g.k_hist, (unsigned long long)DK * 3 * 2});
+            desc.push_back({g.v, g.v_hist, (unsigned long long)DV * 3 * 2});
+            desc.push_back({g.ssm, g.ssm_hist, (unsigned long long)GDP_HEADS * GDP_V * GDP_QK * 4});
+        }
+        if (cudaMalloc(&s.d_spec_rb, desc.size() * sizeof(NcRollbackDesc)) != cudaSuccess) {
+            (void)cudaGetLastError();
+            s.spec_hist_failed = true;
+            return false;
+        }
+        CK(cudaMemcpy(s.d_spec_rb, desc.data(), desc.size() * sizeof(NcRollbackDesc), cudaMemcpyHostToDevice));
+        s.spec_hist_ready = true;
+        return true;
+    }
+
+
     int running() const { int n = 0; for (auto& s : S) n += s.req >= 0; return n; }
     bool slot_ready(int i) {
         MuxSlot& s = S[(size_t)i];
@@ -193,7 +262,7 @@ struct Mux {
         s.blk = e.kv_blk;
         for (size_t k = 0; k < e.L.size(); ++k)
             if (e.L[k].mixer == 2) { s.d[k] = {e.L[k].dsa.kc, e.L[k].dsa.vc, e.L[k].dsa.ikc}; s.spilled = e.L[k].dsa.kv_spilled; }
-        if (s.mcap) s.mpos = e.mtp.mpos;
+        if (e.mtp.loaded) mtp_pos = e.mtp.mpos;
     }
     void activate(int i) {
         stash();
@@ -209,7 +278,9 @@ struct Mux {
         e.kv_blk = s.blk;
         e.kv_home = i == 0;
         e.mtp.d_rb = s.d_rb;
-        mtp_point(s);
+        // the MTP cells belong to one conversation; for every other one the drafter does not exist
+        e.mtp.loaded = mtp_loaded && s.conv.id == mtp_conv;
+        if (e.mtp.loaded) e.mtp.mpos = mtp_pos;
         MuxReq* r = s.req >= 0 ? &R.at(s.req) : nullptr;
         e.kv_want = r ? (int)r->ids.size() : 0;
         multi();
@@ -280,7 +351,7 @@ struct Mux {
         CK(cudaStreamSynchronize(e.st));
     }
     size_t conv_bytes(const MuxConv& c) const {
-        size_t b = c.kv.size() + c.mkv.size();
+        size_t b = c.kv.size();
         for (auto& k : c.cks) b += k.blob.size();
         return b;
     }
@@ -301,9 +372,6 @@ struct Mux {
         for (auto& k : c.cks) need += k.blob.size();
         if (!keep && (c.live.size() < 256 || need > park_max)) { c.live.clear(); c.cks.clear(); }
         if (!c.live.empty()) kv_host(c.kv, c.live.size(), true);
-        c.mn = 0;
-        if (mtp_loaded) for (auto& k : c.cks) if (k.mtp_ok) c.mn = std::max(c.mn, (int)k.toks.size() - 1);
-        if (c.mn > 0) mtp_host(s, c.mkv, (size_t)c.mn, true);
         c.used = ++clock;
         return c;
     }
@@ -329,101 +397,16 @@ struct Mux {
             for (auto& l : e.L) if (l.mixer == 2) { l.dsa.kv_spilled = true; l.dsa.kc = l.dsa.kc_hdev; l.dsa.vc = l.dsa.vc_hdev; l.dsa.ikc = l.dsa.ikc_hdev; }
         kv_host(c.kv, c.live.size(), false);
         c.kv = std::vector<uint8_t>();
-        MuxSlot& s = S[(size_t)act];
-        mtp_free(s);
-        if (c.mn > 0 && mtp_place(std::max(want, c.mn) + 2048)) {
-            mtp_host(s, c.mkv, (size_t)c.mn, false);
-            e.mtp.mpos = s.mpos = c.mn;
-        } else for (auto& k : c.cks) k.mtp_ok = false;
-        c.mkv = std::vector<uint8_t>();
-        s.conv = std::move(c);
+        S[(size_t)act].conv = std::move(c);
         return true;
     }
-    // ---- the drafter's cells -------------------------------------------------------------------------------------
-    void mtp_point(MuxSlot& s) {
-        e.mtp.loaded = mtp_loaded && s.mcap > 0;
-        if (!mtp_loaded) return;
-        Dsa& d = e.mtp.l.dsa;
-        d.kc = mk + (size_t)s.mbase * ATT_HD;
-        d.vc = mv + (size_t)s.mbase * ATT_HD;
-        d.ikc = mik + (size_t)s.mbase * IDX_HD;
-        e.mtp.h_prev = s.h_prev;
-        e.mtp.mpos = s.mpos;
+    void mtp_take(MuxConv& c) {
+        if (mtp_conv == c.id) return;
+        mtp_conv = c.id;
+        auto clear = [&](MuxConv& o) { for (auto& k : o.cks) k.mtp_ok = false; };
+        for (auto& s : S) clear(s.conv);
+        for (auto& p : parked) clear(p);
     }
-    void mtp_free(MuxSlot& s) { s.mcap = s.mpos = 0; if (&s == &S[(size_t)act]) mtp_point(s); }
-    void mtp_host(const MuxSlot& s, std::vector<uint8_t>& b, size_t n, bool save) {
-        const std::pair<bf16*, int> t[3] = {{mk, ATT_HD}, {mv, ATT_HD}, {mik, IDX_HD}};
-        if (save) b.resize(n * (size_t)(2 * ATT_HD + IDX_HD) * 2);
-        size_t off = 0;
-        for (auto& x : t) {
-            bf16* g = x.first + (size_t)s.mbase * (size_t)x.second;
-            const size_t by = n * (size_t)x.second * 2;
-            if (save) CK(cudaMemcpyAsync(b.data() + off, g, by, cudaMemcpyDeviceToHost, e.st));
-            else CK(cudaMemcpyAsync(g, b.data() + off, by, cudaMemcpyHostToDevice, e.st));
-            off += by;
-        }
-        CK(cudaStreamSynchronize(e.st));
-    }
-    // `want` MTP cells for the active slot; the live ones move along. Slot 0 starts at cell 0 (its conversation stays there while it is idle), the others are
-    // stacked down from the end. false: no room, nothing changed.
-    bool mtp_place(int want) {
-        if (!mtp_loaded) return false;
-        MuxSlot& s = S[(size_t)act];
-        want = std::min(want, e.max_ctx);
-        if (s.mcap >= want) return true;
-        std::vector<std::pair<int, int>> u;
-        for (auto& o : S) if (&o != &s && o.req >= 0 && o.mcap) u.push_back({o.mbase, o.mcap});
-        std::sort(u.rbegin(), u.rend());
-        int base = -1, top = e.max_ctx;
-        if (act == 0) { if (u.empty() || u.back().first >= want) base = 0; }
-        else {
-            for (auto& x : u) { if (top - (x.first + x.second) >= want) { base = top - want; break; } top = x.first; }
-            if (base < 0 && top >= want) base = top - want;
-        }
-        if (base < 0) return false;
-        const size_t n = s.mcap ? (size_t)e.mtp.mpos : 0;
-        std::vector<uint8_t> b;
-        const bool move = n > 0 && base != s.mbase;
-        if (move) mtp_host(s, b, n, true);
-        s.mbase = base;
-        s.mcap = want;
-        s.mpos = (int)n;
-        if (move) mtp_host(s, b, n, false);
-        if (act != 0 && S[0].req < 0) for (auto& k : S[0].conv.cks) if ((int)k.toks.size() > base) k.mtp_ok = false;  // written over
-        mtp_point(s);
-        return true;
-    }
-    // cells for the next step of a decoding request; without them it goes on without the drafter
-    void mtp_room(MuxReq& r) {
-        if (!r.mtp || e.mtp.mpos + HIST_SLOTS + 1 <= S[(size_t)act].mcap || S[(size_t)act].mcap == e.max_ctx) return;
-        if (!mtp_place(e.mtp.mpos + 8192) && !mtp_place(e.mtp.mpos + 512)) { r.mtp = false; mtp_free(S[(size_t)act]); }
-    }
-    // K/V-only cells (mtp_kv_only) for rows of several slots: `hid` holds the hidden of each row, rs = (slot, rows)
-    void mtp_cells(const std::vector<int>& tk, const std::vector<std::pair<int, int>>& rs) {
-        const int n = (int)tk.size();
-        if (!n) return;
-        Engine::Mtp& m = e.mtp;
-        const Dsa& d = m.l.dsa;
-        e.embed_rows(tk.data(), n);
-        nc_rmsnorm_bf16(e.d_emb, m.norm_e, m.pe, n, H, EPS, e.st);
-        nc_rmsnorm_bf16(hid, m.norm_h, m.ph, n, H, EPS, e.st);
-        nc_concat_bf16(m.pe, m.ph, m.pair, n, H, e.st);
-        e.qlin(m.linear, m.pair, n, m.u0);
-        nc_rmsnorm_bf16(m.u0, m.l.attn_norm, e.d_normed, n, H, EPS, e.st);
-        nc_bf16_linear(e.cb, e.d_normed, d.wk, e.d_dsa_k, n, ATT_HD, H, e.st);
-        nc_bf16_linear(e.cb, e.d_normed, d.wv, e.d_dsa_v, n, ATT_HD, H, e.st);
-        nc_bf16_linear(e.cb, e.d_normed, d.idx_wk, e.d_idx_k, n, IDX_HD, H, e.st);
-        nc_layernorm_bf16(e.d_idx_k, d.kn_w, d.kn_b, e.d_idx_kn, n, IDX_HD, DSA_EPS, e.st);
-        size_t o = 0;
-        for (auto& x : rs) {
-            MuxSlot& s = S[(size_t)x.first];
-            nc_kv_cache_append(e.d_dsa_k + o * ATT_HD, e.d_dsa_v + o * ATT_HD, mk + (size_t)s.mbase * ATT_HD, mv + (size_t)s.mbase * ATT_HD, s.mpos, x.second, ATT_HD, e.st, NcKvType::BF16);
-            nc_idx_k_cache_append(e.d_idx_kn + o * IDX_HD, mik + (size_t)s.mbase * IDX_HD, s.mpos, x.second, IDX_HD, e.st);
-            s.mpos += x.second;
-            o += (size_t)x.second;
-        }
-    }
-    void hid_row(int row, const bf16* src, int n = 1) { CK(cudaMemcpyAsync(hid + (size_t)row * H, src, (size_t)n * H * 2, cudaMemcpyDeviceToDevice, e.st)); }
 
     // ---- requests ---------------------------------------------------------------------------------------------
     void parse(const std::string& ln) {
@@ -546,15 +529,13 @@ struct Mux {
     void done(int id, const char* finish) {
         MuxReq& r = R.at(id);
         const double tg = r.tg0 > 0 ? (now_s() - r.tg0) * 1000.0 : 0.0;
-        unsigned long long pd = 0, pa = 0, md = 0, ma = 0;
+        unsigned long long pd = 0, pa = 0;
         if (r.spec) {
             pd = r.spec->st.drafted[0];
             pa = r.spec->st.accepted[0];
-            md = r.spec->st.drafted[2];
-            ma = r.spec->st.accepted[2];
             proto.reset(new Spec2(*r.spec));  // costs and acceptance estimates carry over
         }
-        line(r, "DONE %d %d %.2f %.2f %s %llu %llu %d %llu %llu %llu %llu", r.gen, (int)r.ids.size(), r.pp_ms, tg, finish, ma, md, r.reused, (unsigned long long)r.hits, (unsigned long long)r.looks, pd, pa);
+        line(r, "DONE %d %d %.2f %.2f %s 0 0 %d %llu %llu %llu %llu", r.gen, (int)r.ids.size(), r.pp_ms, tg, finish, r.reused, (unsigned long long)r.hits, (unsigned long long)r.looks, pd, pa);
         flush();
         if (r.slot >= 0) {
             activate(r.slot);
@@ -569,7 +550,6 @@ struct Mux {
                 park(take_conv(false));
                 drop_kv();
             }
-            mtp_free(s);
         }
         R.erase(id);
         solo_since = now_s();
@@ -583,7 +563,6 @@ struct Mux {
         c.id = -id;  // found again by its request
         parked.push_back(std::move(c));
         drop_kv();
-        mtp_free(S[(size_t)act]);
         S[(size_t)act].req = -1;
         r.slot = -1;
         r.mtp = false;
@@ -628,7 +607,6 @@ struct Mux {
             std::fprintf(stderr, "\n");
         }
         activate(slot);
-        mtp_free(S[(size_t)slot]);
         const bool in_place = pk < 0 && ck >= 0;  // only ever slot 0
         if (slot == 0 && !in_place && !S[0].conv.live.empty()) {
             if (nrun > 0 || pk >= 0) park(take_conv(false));  // others are active: this conversation will be back
@@ -658,9 +636,15 @@ struct Mux {
             if (e.kv_multi && !e.kv_fit(want + 1)) { if (slot) drop_kv(); return false; }
         }
         s.req = id;
+        s.mtp_pos = 0;
+        s.mtp_h_ready = false;
         r.slot = slot;
-        r.mtp = mtp_loaded && g_serve_spec && !img && mtp_place(want + std::min(r.max_new, 2048) + 16);
-        e.mtp.mpos = 0;
+        // the drafter: free when no running request holds its cells
+        bool mtp_free = mtp_loaded && g_serve_spec && !img && !r.resumed;
+        for (auto& o : S) if (o.req >= 0 && &o != &s && o.conv.id == mtp_conv && R.at(o.req).mtp) mtp_free = false;
+        if (mtp_free) mtp_take(s.conv);
+        e.mtp.loaded = mtp_loaded && s.conv.id == mtp_conv;
+        r.mtp = mtp_free;
         e.kv_want = want;
         multi();
         const double t = now_s();
@@ -679,11 +663,11 @@ struct Mux {
                 prune(s.conv);
                 line(r, "RESUME %d", r.reused);
             }
-        } else {
-            r.have_prev = false;
-            if (!r.resumed) r.o = r.reused = 0;
+        } else if (!r.resumed) {
+            e.mtp.mpos = 0;
+            r.o = r.reused = 0;
         }
-        if (!r.mtp) mtp_free(s);
+        if (!e.mtp.loaded) r.mtp = false;
         // a newcomer starts level with the least served of the others, so it neither waits for a long prompt nor starves one
         double mn = 1e30;
         for (auto& q : R) if (q.first != id && q.second.ph == MuxReq::PREFILL) mn = std::min(mn, q.second.served);
@@ -747,7 +731,7 @@ struct Mux {
             if (r.max_new == 0) { r.ph = MuxReq::PREFILL; done(id, "length"); return; }
             r.ph = MuxReq::DECODE;
             r.tg0 = now_s();
-            if ((r.temp <= 0.f || spec_sampled()) && g_serve_spec) {
+            if (r.temp <= 0.f && g_serve_spec) {
                 r.spec.reset(new Spec2(*proto));
                 r.spec->cfg.rho0 = e.acfg.spec_rho0;
                 r.spec->set_prediction(r.pred);
@@ -783,7 +767,6 @@ struct Mux {
         MuxReq& r = R.at(id);
         activate(r.slot);
         if (!room(id, 9)) return;
-        mtp_room(r);
         MuxConv& c = S[(size_t)r.slot].conv;
         static const bool spec_cpu = std::getenv("NCX_SPEC_CPU") && std::atoi(std::getenv("NCX_SPEC_CPU")) != 0;
         const uint64_t h0 = e.tier.hits, m0 = e.tier.misses;
@@ -794,9 +777,7 @@ struct Mux {
             sp.cfg.use_mtp = r.mtp && e.acfg.spec_mtp;
             sp.cfg.max_t = std::max(1, std::min(e.acfg.spec_max_t, e.max_ctx - e.pos - 1));
             e.cpu_experts_on = cpu_base && spec_cpu;
-            if (r.temp > 0.f) sp.pick = [&r](const float* lg) { return mux_sample(lg, r.temp, r.top_p, r.min_p, r.top_k, r.rng); };
             const int y = r.next, n = spec2_cycle(sp, y, r.max_new - r.gen, em, stop);
-            sp.pick = nullptr;
             e.cpu_experts_on = cpu_base;
             c.live.push_back(y);
             for (int i = 0; i + 1 < n; ++i) c.live.push_back(em[(size_t)i]);
@@ -810,230 +791,256 @@ struct Mux {
         r.looks += e.tier.hits - h0 + e.tier.misses - m0;
         for (int t : em) if (emit(id, t)) return;
     }
-    struct Draft { int id = 0, row = 0, src = -1, bin = 0; bool cell = false; double q = 0; std::vector<int> ch; };
     void decode(std::vector<int> ids) {
         if (ids.size() == 1) { decode_one(ids[0]); return; }
-        for (size_t i = 0; i < ids.size();) {  // room first: a request that has to wait is not in the step
+        static const bool mux_spec = [] {
+            const char* v = std::getenv("NCX_MUX_SPEC");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
+        }();
+        static const bool mux_joint = [] {
+            const char* v = std::getenv("NCX_MUX_JOINT_PLAN");
+            return v == nullptr || (v[0] != '\0' && v[0] != '0');
+        }();
+        static const bool use_joint_mtp = [] {
+            const char* v = std::getenv("NCX_MUX_JOINT_MTP");
+            return v == nullptr || (v[0] != '\0' && v[0] != '0');
+        }();
+        static const int max_mtp_lanes = std::getenv("NCX_JP_MAX_MTP_LANES") ? std::atoi(std::getenv("NCX_JP_MAX_MTP_LANES")) : 4;
+        static const double pass_base = std::getenv("NCX_JP_PASS_BASE") ? std::atof(std::getenv("NCX_JP_PASS_BASE")) : 26.0;
+        static const double pass_slope = std::getenv("NCX_JP_PASS_SLOPE") ? std::atof(std::getenv("NCX_JP_PASS_SLOPE")) : 3.2;
+        static const double draft_base = std::getenv("NCX_JP_DRAFT_BASE") ? std::atof(std::getenv("NCX_JP_DRAFT_BASE")) : 3.5;
+        static const double draft_slope = std::getenv("NCX_JP_DRAFT_SLOPE") ? std::atof(std::getenv("NCX_JP_DRAFT_SLOPE")) : 1.0;
+        auto pass_ms = [&](int rows) { return pass_base + pass_slope * (double)rows; };
+        auto draft_ms = [&](int lanes) { return lanes <= 0 ? 0.0 : draft_base + draft_slope * (double)lanes; };
+        auto exp_acc = [](float c) -> double {
+            const double cd = c;
+            if (cd >= 0.99) return 0.92;
+            if (cd >= 0.90) return 0.79;
+            return cd < 0.20 ? 0.10 : 0.20 + 0.40 * cd;
+        };
+
+        for (size_t i = 0; i < ids.size();) {
             activate(R.at(ids[i]).slot);
-            if (!room(ids[i], HIST_SLOTS)) { ids.erase(ids.begin() + (long)i); continue; }
-            MuxReq& r = R.at(ids[i++]);
-            if (r.mtp && !r.spec) { r.mtp = false; mtp_free(S[(size_t)act]); }
-            mtp_room(r);
+            if (room(ids[i], (mux_spec && (int)ids.size() <= max_mtp_lanes) ? MUX_MAX : 1)) ++i; else ids.erase(ids.begin() + (long)i);
         }
         if (ids.size() < 2) { if (!ids.empty()) decode_one(ids[0]); return; }
-        stash();
+
         const int n = (int)ids.size();
-        static const bool on = !(std::getenv("NCX_SPEC_MUX") && std::atoi(std::getenv("NCX_SPEC_MUX")) == 0);  // 0: no drafts while several requests run
-        Cost& c = cost[std::min(n, HIST_SLOTS)];
-        ++c.step;
-        const bool plain = !on || !g_serve_spec || !d_desc || n >= HIST_SLOTS || c.nb < 4 || c.step % 24 == 0;  // a step without drafts now and then measures what they cost
-        const double td = now_s();
-        std::vector<Draft> D((size_t)n);
-        std::vector<int> tk;                      // drafter rows
-        std::vector<std::pair<int, int>> who;     // their slots
-        std::vector<int> drafted;                 // indices into D that ask the MTP block
-        for (int i = 0; i < n; ++i) {
-            Draft& x = D[(size_t)i];
-            x.id = ids[(size_t)i];
-            MuxReq& r = R.at(x.id);
-            const int left = std::min(r.max_new - r.gen - 1, e.max_ctx - S[(size_t)r.slot].pos - 2);
-            if (plain || !r.spec || left < 1) continue;
-            Spec2& sp = *r.spec;
-            const double solo = 1.0 / sp.cost(1);
-            Spec2::Cand k = sp.cand_pred(solo);
-            if (k.src < 0) k = sp.cand_look(solo);
-            if (k.src >= 0) {
-                x.src = k.src;
-                x.bin = k.bin;
-                x.ch = k.toks;
-                if ((int)x.ch.size() > left) x.ch.resize((size_t)left);
-                static const double pq[3] = {0.6, 0.85, 0.95}, lq[4] = {0.3, 0.45, 0.6, 0.75};
-                x.q = k.src == 0 ? Spec2::bin_q(sp.pb[k.bin], pq[k.bin]) : Spec2::bin_q(sp.lb[k.bin], lq[k.bin]);
-            } else if (r.mtp && e.acfg.spec_mtp && drafted.size() < 4 && (c.gain >= 1.0 || c.step % 16 == 1)) drafted.push_back(i);
-        }
-        if (!drafted.empty()) {  // the MTP block on one row of each request: its first draft
-            Engine::Mtp& m = e.mtp;
-            const int k = (int)drafted.size();
-            std::vector<Engine::SeqState> ms((size_t)k);
-            std::vector<Engine::MuxRun> mr;
-            for (int j = 0; j < k; ++j) {
-                MuxReq& r = R.at(D[(size_t)drafted[(size_t)j]].id);
+        std::vector<std::vector<int>> lane_drafts((size_t)n);
+        std::vector<int> extra((size_t)n, 0);
+        std::vector<int> mtp_lane_idx;
+        std::vector<int> mtp_toks;
+        std::vector<Engine::SeqState> mtp_st((size_t)n);
+        std::vector<Engine::MuxRun> mtp_runs;
+        if (mux_spec) {
+            const int spare = std::max(0, MUX_MAX - n);
+            std::vector<int> limits((size_t)n, 0);
+            std::vector<std::array<double, 8>> chains((size_t)n);
+            std::vector<int> mtp_draft_tok((size_t)n, -1);
+            std::vector<float> mtp_draft_prob((size_t)n, 0.0f);
+
+            // 1) ONE joint DMTP-5 pass across all ready greedy lanes (weights & 512 experts read once).
+            if (use_joint_mtp && e.mtp.loaded && spare > 0 && n <= max_mtp_lanes) {
+                for (int i = 0; i < n && (int)mtp_lane_idx.size() < 4; ++i) {
+                    MuxReq& r = R.at(ids[(size_t)i]);
+                    MuxSlot& s = S[(size_t)r.slot];
+                    if (r.temp > 0.f || !ensure_spec_hist(r.slot) || !ensure_mtp_slot(r.slot) || !s.mtp_h_ready) continue;
+                    if (s.mtp_pos + 1 >= MuxSlot::kMuxMtpCap) continue;
+                    const int row = (int)mtp_lane_idx.size();
+                    mtp_lane_idx.push_back(i);
+                    mtp_toks.push_back(r.next);
+                    CK(cudaMemcpyAsync(e.mtp.hid4 + (size_t)row * H, s.mtp_h_prev, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+                    mtp_st[(size_t)i].d.resize(1);
+                    mtp_st[(size_t)i].d[0] = s.mtp_d;
+                    mtp_st[(size_t)i].pos = s.mtp_pos;
+                    mtp_runs.push_back({&mtp_st[(size_t)i], row, 1});
+                }
+                if (!mtp_runs.empty()) {
+                    const int mN = (int)mtp_runs.size();
+                    e.mtp_forward_mux(mtp_toks.data(), e.mtp.hid4, mN, mtp_runs, nullptr);
+                    nc_bf16_linear_f32(e.cb, e.mtp.out, e.mtp.head, e.mtp.d_lg, mN, 32768, H, e.st);
+                    ncx::launch_top8_softmax(e.mtp.d_lg, mN, 32768, e.mtp.d_tp, e.mtp.d_tv, e.mtp.d_pm, e.st);
+                    CK(cudaMemcpyAsync(e.mtp.h_tp, e.mtp.d_tp, (size_t)mN * 8 * 4, cudaMemcpyDeviceToHost, e.st));
+                    CK(cudaMemcpyAsync(e.mtp.h_pm, e.mtp.d_pm, (size_t)mN * 4, cudaMemcpyDeviceToHost, e.st));
+                    CK(cudaStreamSynchronize(e.st));
+                    for (int row = 0; row < mN; ++row) {
+                        const int i = mtp_lane_idx[(size_t)row];
+                        MuxSlot& s = S[(size_t)R.at(ids[(size_t)i]).slot];
+                        s.mtp_pos += 1;
+                        mtp_draft_tok[(size_t)i] = e.mtp.ids32k[(size_t)e.mtp.h_tp[row * 8]];
+                        mtp_draft_prob[(size_t)i] = e.mtp.h_pm[row];
+                    }
+                }
+            }
+
+            // 2) Per-lane candidate drafts: prefer LOOK (>=2 tokens), else joint DMTP-5 with real confidence.
+            for (int i = 0; i < n; ++i) {
+                MuxReq& r = R.at(ids[(size_t)i]);
                 MuxSlot& s = S[(size_t)r.slot];
-                ms[(size_t)j].d.push_back({mk + (size_t)s.mbase * ATT_HD, mv + (size_t)s.mbase * ATT_HD, mik + (size_t)s.mbase * IDX_HD});
-                ms[(size_t)j].pos = s.mpos++;
-                mr.push_back({&ms[(size_t)j], j, 1});
-                tk.push_back(r.next);
-                hid_row(j, s.h_prev);
+                if (r.temp > 0.f) continue;
+                if (n > max_mtp_lanes && !s.spec_hist_ready) continue;
+                if (!ensure_spec_hist(r.slot)) continue;
+                const int max_k = std::min({spare, HIST_SLOTS - 1, r.max_new - r.gen - 1, e.max_ctx - s.pos - 2});
+                if (max_k <= 0) continue;
+                int look_avail = 0;
+                std::vector<int> look_toks;
+                if (r.spec) {
+                    Spec2& sp = *r.spec;
+                    if (sp.H.empty() || sp.H.back() != r.next) sp.H.push_back(r.next);
+                    sp.look.sync(sp.H, sp.H.size() > 1 ? sp.H.size() - 2 : 0);
+                    const int at = sp.look.find(sp.H);
+                    if (at >= 0 && at + 1 < (int)sp.H.size()) {
+                        look_avail = std::min(max_k, (int)sp.H.size() - (at + 1));
+                        for (int j = 0; j < look_avail; ++j) look_toks.push_back(sp.H[(size_t)(at + 1 + j)]);
+                    }
+                }
+                if (look_avail >= 2) {
+                    lane_drafts[(size_t)i] = std::move(look_toks);
+                    limits[(size_t)i] = look_avail;
+                    double ch = 1.0;
+                    for (int j = 0; j < 8; ++j) {
+                        ch *= (j < look_avail ? 0.78 : 0.10);
+                        chains[(size_t)i][(size_t)j] = ch;
+                        s.joint_chain[(size_t)j] = 0.7 * s.joint_chain[(size_t)j] + 0.3 * ch;
+                    }
+                } else if (mtp_draft_tok[(size_t)i] >= 0) {
+                    lane_drafts[(size_t)i].push_back(mtp_draft_tok[(size_t)i]);
+                    limits[(size_t)i] = 1;
+                    const double p0 = exp_acc(mtp_draft_prob[(size_t)i]);
+                    chains[(size_t)i][0] = p0;
+                    for (int j = 1; j < 8; ++j) chains[(size_t)i][(size_t)j] = 0.0;
+                    s.joint_chain[0] = 0.7 * s.joint_chain[0] + 0.3 * p0;
+                }
             }
-            e.mtp_runs = &mr;
-            e.mtp_forward(tk.data(), hid, k, nullptr, false);
-            e.mtp_runs = nullptr;
-            nc_bf16_linear_f32(e.cb, m.out, m.head, m.d_lg, k, 32768, H, e.st);
-            ncx::launch_top8_softmax(m.d_lg, k, 32768, m.d_tp, m.d_tv, m.d_pm, e.st);
-            CK(cudaMemcpyAsync(m.h_tp, m.d_tp, (size_t)k * 8 * 4, cudaMemcpyDeviceToHost, e.st));
-            CK(cudaMemcpyAsync(m.h_pm, m.d_pm, (size_t)k * 4, cudaMemcpyDeviceToHost, e.st));
-            CK(cudaStreamSynchronize(e.st));
-            for (int j = 0; j < k; ++j) {
-                Draft& x = D[(size_t)drafted[(size_t)j]];
-                const float p1 = m.h_pm[j];
-                x.src = 2;
-                x.cell = true;
-                x.bin = p1 < 0.25f ? 0 : (p1 < 0.45f ? 1 : (p1 < 0.65f ? 2 : (p1 < 0.85f ? 3 : 4)));
-                x.q = Spec2::bin_q(R.at(x.id).spec->m1[x.bin], Spec2::m1_prior(x.bin));
-                x.ch.assign(1, m.ids32k[(size_t)m.h_tp[j * 8]]);
+
+            // 3) PlanJointDrafts (MBufo Inkling v1.6.0): maximize expected tokens/ms across active lanes.
+            const int drafted = (int)mtp_runs.size();
+            if (mux_joint && spare > 0) {
+                std::vector<int> len((size_t)n, 0), best_len((size_t)n, 0);
+                int rows = n;
+                double tokens = (double)n;
+                double best_rate = tokens / (pass_ms(rows) + draft_ms(drafted));
+                while (rows < MUX_MAX) {
+                    int pick = n;
+                    double gain = 0.0;
+                    for (int i = 0; i < n; ++i) {
+                        if (len[(size_t)i] < limits[(size_t)i] && chains[(size_t)i][(size_t)len[(size_t)i]] > gain) {
+                            pick = i;
+                            gain = chains[(size_t)i][(size_t)len[(size_t)i]];
+                        }
+                    }
+                    if (pick == n) break;
+                    ++len[(size_t)pick];
+                    ++rows;
+                    tokens += gain;
+                    const double rate = tokens / (pass_ms(rows) + draft_ms(drafted));
+                    if (rate > best_rate) {
+                        best_rate = rate;
+                        best_len = len;
+                    }
+                }
+                extra = best_len;
+            } else if (spare > 0) {
+                for (int i = 0; i < n; ++i) extra[(size_t)i] = std::min(limits[(size_t)i], spare / n + (i < spare % n ? 1 : 0));
             }
         }
-        // the other requests' MTP cells, so their drafter stays in step
-        tk.clear();
-        for (auto& x : D) {
-            MuxReq& r = R.at(x.id);
-            if (!r.mtp || x.cell) continue;
-            hid_row((int)tk.size(), S[(size_t)r.slot].h_prev);
-            tk.push_back(r.next);
-            who.push_back({r.slot, 1});
+
+        for (int id : ids) {
+            MuxReq& r = R.at(id);
+            if (!r.mtp) continue;
+            if (!r.spec) { r.mtp = false; continue; }
+            activate(r.slot);
+            mtp_kv_only(e, &r.next, e.mtp.h_prev, 1);
         }
-        mtp_cells(tk, who);
-        const double draft_ms = 1e3 * (now_s() - td);
-        // the drafts share the rows of one step: the likeliest ones that raise the expected tokens per ms
-        if (!plain) {
-            std::vector<std::pair<double, int>> v;
-            for (int i = 0; i < n; ++i) { double p = 1; for (size_t j = 0; j < D[(size_t)i].ch.size(); ++j) v.push_back({p *= D[(size_t)i].q, i}); }
-            std::stable_sort(v.begin(), v.end(), [](const std::pair<double, int>& a, const std::pair<double, int>& b) { return a.first > b.first; });
-            if ((int)v.size() > HIST_SLOTS - n) v.resize((size_t)(HIST_SLOTS - n));
-            const double slope = c.ns ? c.slope : 0.3 * c.base / n;
-            double E = n, best = n / c.base * 1.01;
-            size_t take = 0;
-            for (size_t j = 0; j < v.size(); ++j) { E += v[j].first; const double rt = E / (c.base + slope * (double)(j + 1)); if (rt > best) { best = rt; take = j + 1; } }
-            if (!take && c.step - c.last > 64) take = std::min(v.size(), (size_t)n);  // not tried for a while: the cost is measured again
-            std::vector<size_t> len((size_t)n, 0);
-            for (size_t j = 0; j < take; ++j) ++len[(size_t)v[j].second];
-            for (int i = 0; i < n; ++i) D[(size_t)i].ch.resize(len[(size_t)i]);
-        }
+        stash();
         std::vector<Engine::SeqState> st((size_t)n);
         std::vector<Engine::MuxRun> runs;
         std::vector<int> toks;
+        std::vector<int> row0((size_t)n, 0);
         bool greedy = false;
         for (int i = 0; i < n; ++i) {
-            Draft& x = D[(size_t)i];
-            const MuxReq& r = R.at(x.id);
-            const MuxSlot& s = S[(size_t)r.slot];
+            const MuxSlot& s = S[(size_t)R.at(ids[(size_t)i]).slot];
             st[(size_t)i].g = s.g;
             st[(size_t)i].d = s.d;
             st[(size_t)i].pos = s.pos;
-            x.row = (int)toks.size();
-            runs.push_back({&st[(size_t)i], x.row, 1 + (int)x.ch.size()});
-            toks.push_back(r.next);
-            toks.insert(toks.end(), x.ch.begin(), x.ch.end());
-            greedy |= r.temp <= 0.f;
+            row0[(size_t)i] = (int)toks.size();
+            const int nt = 1 + extra[(size_t)i];
+            runs.push_back({&st[(size_t)i], row0[(size_t)i], nt});
+            toks.push_back(R.at(ids[(size_t)i]).next);
+            for (int j = 0; j < extra[(size_t)i]; ++j) toks.push_back(lane_drafts[(size_t)i][(size_t)j]);
+            greedy |= R.at(ids[(size_t)i]).temp <= 0.f;
         }
-        const int T = (int)toks.size();
+        const int total_rows = (int)toks.size();
         static const bool spec_cpu = std::getenv("NCX_SPEC_CPU") && std::atoi(std::getenv("NCX_SPEC_CPU")) != 0;
         const uint64_t h0 = e.tier.hits, m0 = e.tier.misses;
-        const double tv = now_s();
-        e.cpu_experts_on = cpu_base && ((!greedy && T == n) || spec_cpu);
+        e.cpu_experts_on = cpu_base && (!greedy || spec_cpu || total_rows == n);
         e.mux = &runs;
-        e.record_hist = T > n;
         const int pos_act = e.pos;
         e.pos = 0;
-        e.forward(toks.data(), T);
+        e.forward(toks.data(), total_rows);
         e.pos = pos_act;
-        e.record_hist = false;
         e.mux = nullptr;
         e.cpu_experts_on = cpu_base;
-        e.logits(0, T);
-        int am[HIST_SLOTS] = {};
-        for (auto& x : D) {
-            const bool g = R.at(x.id).temp <= 0.f;
-            const size_t o = (size_t)x.row, k = x.ch.size() + 1;
-            if (g) for (size_t j = o; j < o + k; ++j) nc_argmax_f32(e.d_logits + j * VOCAB, VOCAB, e.d_amax_id + j, e.d_amax_val + j, e.st);
-            else CK(cudaMemcpyAsync(rows.data() + o * VOCAB, e.d_logits + o * VOCAB, k * VOCAB * 4, cudaMemcpyDeviceToHost, e.st));
-        }
-        if (greedy) CK(cudaMemcpyAsync(am, e.d_amax_id, (size_t)T * 4, cudaMemcpyDeviceToHost, e.st));
-        CK(cudaStreamSynchronize(e.st));
-        const double ms = 1e3 * (now_s() - tv);
-        const uint64_t dh = e.tier.hits - h0, dm = e.tier.misses - m0;
-        h_desc.clear();
-        tk.clear();
-        who.clear();
-        int made = 0;
-        std::vector<std::vector<int>> outs((size_t)n);
+        e.logits(0, total_rows);
+        int am[MUX_MAX] = {};
         for (int i = 0; i < n; ++i) {
-            Draft& x = D[(size_t)i];
-            MuxReq& r = R.at(x.id);
+            if (R.at(ids[(size_t)i]).temp <= 0.f) {
+                const int nt = 1 + extra[(size_t)i];
+                for (int j = 0; j < nt; ++j) {
+                    const int ridx = row0[(size_t)i] + j;
+                    nc_argmax_f32(e.d_logits + (size_t)ridx * VOCAB, VOCAB, e.d_amax_id + ridx, e.d_amax_val + ridx, e.st);
+                }
+            }
+        }
+        if (greedy) CK(cudaMemcpyAsync(am, e.d_amax_id, (size_t)total_rows * 4, cudaMemcpyDeviceToHost, e.st));
+        for (int i = 0; i < n; ++i)
+            if (R.at(ids[(size_t)i]).temp > 0.f)
+                CK(cudaMemcpyAsync(rows.data() + (size_t)i * VOCAB, e.d_logits + (size_t)row0[(size_t)i] * VOCAB, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost, e.st));
+        for (int i = 0; i < n; ++i) {
+            MuxSlot& sl = S[(size_t)R.at(ids[(size_t)i]).slot];
+            if (R.at(ids[(size_t)i]).mtp) CK(cudaMemcpyAsync(e.mtp.h_prev, e.d_final_h + (size_t)row0[(size_t)i] * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+            if (mux_spec && n <= max_mtp_lanes && e.mtp.loaded && ensure_mtp_slot(R.at(ids[(size_t)i]).slot)) {
+                CK(cudaMemcpyAsync(sl.mtp_h_prev, e.d_final_h + (size_t)row0[(size_t)i] * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+                sl.mtp_h_ready = true;
+            }
+        }
+        CK(cudaStreamSynchronize(e.st));
+        const uint64_t dh = e.tier.hits - h0, dm = e.tier.misses - m0;
+        std::vector<std::vector<int>> emitted((size_t)n);
+        for (int i = 0; i < n; ++i) {
+            MuxReq& r = R.at(ids[(size_t)i]);
             MuxSlot& s = S[(size_t)r.slot];
-            const int K = (int)x.ch.size();
-            // the tokens of the model, in order, as long as the draft before each of them was one (see Spec2::pick)
-            int acc = 0, hit = 0, t = 0;
-            for (int j = 0; j <= K; ++j) {
-                t = r.temp > 0.f ? mux_sample(rows.data() + (size_t)(x.row + j) * VOCAB, r.temp, r.top_p, r.min_p, r.top_k, r.rng) : am[x.row + j];
-                if (j == K || t != x.ch[(size_t)j]) break;
-                ++hit;
-                if (t == 2) break;  // the end of the answer is never fed
-                ++acc;
-            }
-            std::vector<int>& o = outs[(size_t)i];
-            o.assign(x.ch.begin(), x.ch.begin() + acc);
-            o.push_back(t);
-            made += acc + 1;
-            if (acc < K)  // the recurrent state after the last token that counts
-                for (size_t k = 0; k < e.L.size(); ++k) {
-                    if (e.L[k].mixer != 1) continue;
-                    const Gdp& l = e.L[k].gdp;
-                    const size_t a = (size_t)(x.row + acc), sb = (size_t)GDP_HEADS * GDP_V * GDP_QK;
-                    h_desc.push_back({s.g[k].q, l.q_hist + a * DQ * 3, (unsigned long long)DQ * 6});
-                    h_desc.push_back({s.g[k].k, l.k_hist + a * DK * 3, (unsigned long long)DK * 6});
-                    h_desc.push_back({s.g[k].v, l.v_hist + a * DV * 3, (unsigned long long)DV * 6});
-                    h_desc.push_back({s.g[k].ssm, l.ssm_hist + a * sb, (unsigned long long)sb * 4});
+            const int k = extra[(size_t)i];
+            int n_acc = 0;
+            if (r.temp > 0.f) {
+                emitted[(size_t)i].push_back(mux_sample(rows.data() + (size_t)i * VOCAB, r.temp, r.top_p, r.min_p, r.top_k, r.rng));
+            } else {
+                while (n_acc < k && am[row0[(size_t)i] + n_acc] == lane_drafts[(size_t)i][(size_t)n_acc]) ++n_acc;
+                for (int j = 0; j <= n_acc; ++j) emitted[(size_t)i].push_back(am[row0[(size_t)i] + j]);
+                if (k > 0 && n_acc < k) {
+                    nc_rollback_copy(s.d_spec_rb, e.mtp.n_rb, n_acc, e.mtp.rb_max, e.st);
                 }
-            if (r.mtp) {
-                if (acc > 0) {
-                    hid_row((int)tk.size(), e.d_final_h + (size_t)x.row * H, acc);
-                    tk.insert(tk.end(), x.ch.begin(), x.ch.begin() + acc);
-                    who.push_back({r.slot, acc});
-                }
-                CK(cudaMemcpyAsync(s.h_prev, e.d_final_h + (size_t)(x.row + acc) * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
             }
-            s.conv.live.insert(s.conv.live.end(), toks.begin() + x.row, toks.begin() + x.row + acc + 1);
-            s.pos += acc + 1;
-            if (r.slot == act) e.pos += acc + 1;
+            if (mux_spec && e.mtp.loaded && s.mtp_alloc_done && !s.mtp_alloc_failed && n_acc > 0) {
+                CK(cudaMemcpyAsync(s.mtp_h_prev, e.d_final_h + (size_t)(row0[(size_t)i] + n_acc) * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+                s.mtp_h_ready = true;
+            }
+            const int adv = 1 + n_acc;
+            for (int j = 0; j < adv; ++j) s.conv.live.push_back(toks[(size_t)(row0[(size_t)i] + j)]);
+            if (r.slot == act) e.pos += adv;
+            s.pos += adv;
             r.hits += dh / (uint64_t)n;
             r.looks += (dh + dm) / (uint64_t)n;
-            if (!r.spec) continue;
-            Spec2& sp = *r.spec;
-            if (K > 0) {
-                ++sp.st.used[x.src];
-                sp.st.drafted[x.src] += (uint64_t)K;
-                sp.st.accepted[x.src] += (uint64_t)hit;
-                Spec2::Bin& b = x.src == 0 ? sp.pb[x.bin] : (x.src == 1 ? sp.lb[x.bin] : sp.m1[x.bin]);
-                b.acc = 0.98 * b.acc + hit;
-                b.dr = 0.98 * b.dr + std::min(K, hit + 1);
+            if (r.spec) {
+                for (int t : emitted[(size_t)i]) { r.spec->H.push_back(t); r.spec->note_token(t, false); }
             }
-            for (int y : o) { sp.H.push_back(y); sp.note_token(y, false); }
-            if (sp.pcur < 0) sp.realign();
         }
-        if (!h_desc.empty()) {
-            CK(cudaMemcpyAsync(d_desc, h_desc.data(), h_desc.size() * sizeof(NcRollbackDesc), cudaMemcpyHostToDevice, e.st));
-            nc_rollback_copy(d_desc, (int)h_desc.size(), 0, e.mtp.rb_max, e.st);
+        if (mux_spec) CK(cudaStreamSynchronize(e.st));
+        for (int i = 0; i < n; ++i) {
+            for (int t : emitted[(size_t)i]) if (emit(ids[(size_t)i], t)) break;
         }
-        mtp_cells(tk, who);
-        if (S[(size_t)act].mcap) e.mtp.mpos = S[(size_t)act].mpos;
-        if (!h_desc.empty()) CK(cudaStreamSynchronize(e.st));  // (h_desc is used again)
-        if (T == n) { c.base = c.nb == 0 ? ms : (c.nb < 4 ? std::min(c.base, ms) : 0.8 * c.base + 0.2 * std::min(ms, 1.5 * c.base)); ++c.nb; }  // (the first steps of a size run cold)
-        else {
-            const double sl = std::max(0.0, std::min(c.base / n, (ms - c.base) / (T - n)));  // (one more row never costs more than the average one: a hiccup)
-            c.slope = c.ns ? 0.9 * c.slope + 0.1 * sl : sl;
-            ++c.ns;
-            c.last = c.step;
-        }
-        if (!plain && T == n) {  // nothing measured in this step: old measurements fade, so a slow moment does not turn the drafts off for good
-            c.slope += 0.03 * (0.3 * c.base / n - c.slope);
-            c.gain += 0.02 * (1.1 - c.gain);
-        }
-        if (!drafted.empty()) c.gain = 0.95 * c.gain + 0.05 * ((made / (ms + draft_ms)) / (n / c.base));
-        if (std::getenv("NCX_SPEC_DEBUG") && c.step % 100 == 0)
-            std::fprintf(stderr, "[mux] n %d: plain %.1f ms, +%.1f ms per draft row, drafting %.1f ms, gain %.2f\n", n, c.base, c.slope, draft_ms, c.gain);
-        for (int i = 0; i < n; ++i) for (int y : outs[(size_t)i]) if (emit(ids[(size_t)i], y)) break;
-    }    // the last running request moves to the resident slot, so the expert cache is whole again
+    }
+    // the last running request moves to the resident slot, so the expert cache is whole again
     void go_home(int id) {
         MuxReq& r = R.at(id);
         activate(0);
@@ -1041,11 +1048,11 @@ struct Mux {
         S[0].conv = MuxConv();
         S[0].conv.id = ++conv_seq;
         activate(r.slot);
+        const bool own = S[(size_t)act].conv.id == mtp_conv;
         add_ckpt(true);
         const int cid = S[(size_t)act].conv.id;
         MuxConv c = take_conv(true);
         drop_kv();
-        mtp_free(S[(size_t)act]);
         S[(size_t)act].req = -1;
         r.slot = 0;
         activate(0);
@@ -1053,9 +1060,10 @@ struct Mux {
         if (!unpark(c, 0)) { std::fprintf(stderr, "[mux] internal error: no resident room\n"); std::exit(9); }
         S[0].conv.id = cid;
         S[0].req = id;
-        bool ok = false;
-        for (auto& k : S[0].conv.cks) if (k.toks.size() == S[0].conv.live.size()) { ncx_ckpt_restore(e, k); ok = k.mtp_ok; break; }
-        if (!ok) { r.mtp = false; mtp_free(S[0]); }
+        e.mtp.loaded = mtp_loaded && own;
+        if (own) e.mtp.mpos = mtp_pos;
+        for (auto& k : S[0].conv.cks) if (k.toks.size() == S[0].conv.live.size()) { ncx_ckpt_restore(e, k); break; }
+        if (own) mtp_pos = e.mtp.mpos;
         std::fprintf(stderr, "[mux] request %ld is alone: moved to the resident slot at %d tokens\n", r.rid, e.pos);
     }
 };
